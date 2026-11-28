@@ -92,21 +92,39 @@ export const renderMarkdown = (markdown: string): string => {
   return html;
 };
 
+// The HTML named entities for U+00A0..U+00FF, in code point order (accented
+// letters and common symbols).
+const LATIN1_ENTITY_NAMES =
+  "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr " +
+  "deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest " +
+  "Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml " +
+  "Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times " +
+  "Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring aelig " +
+  "ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde " +
+  "ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml";
+const LATIN1_FIRST_CODE_POINT = 0xa0;
+
+// Pure function: map each Latin-1 entity name to its character.
+const buildLatin1Entities = (): Record<string, string> => {
+  const entities: Record<string, string> = {};
+  for (const [index, name] of LATIN1_ENTITY_NAMES.split(" ").entries()) {
+    entities[name] = String.fromCodePoint(LATIN1_FIRST_CODE_POINT + index);
+  }
+  return entities;
+};
+
 // Named entities decoded when extracting plain text. marked only emits the
-// first five itself; the rest are common ones authors write by hand in
-// markdown, which a browser decodes when rendering.
+// first five itself; the rest are ones authors write by hand in markdown,
+// which a browser decodes when rendering: all of Latin-1, plus common
+// typographic punctuation and arrows. Entity names are case-sensitive.
 const NAMED_ENTITIES: Record<string, string> = {
+  ...buildLatin1Entities(),
   amp: "&",
   lt: "<",
   gt: ">",
   quot: '"',
   apos: "'",
-  nbsp: "\u00a0",
-  copy: "\u00a9",
-  reg: "\u00ae",
   trade: "\u2122",
-  deg: "\u00b0",
-  middot: "\u00b7",
   bull: "\u2022",
   hellip: "\u2026",
   ndash: "\u2013",
@@ -115,9 +133,6 @@ const NAMED_ENTITIES: Record<string, string> = {
   rsquo: "\u2019",
   ldquo: "\u201c",
   rdquo: "\u201d",
-  laquo: "\u00ab",
-  raquo: "\u00bb",
-  times: "\u00d7",
   larr: "\u2190",
   uarr: "\u2191",
   rarr: "\u2192",

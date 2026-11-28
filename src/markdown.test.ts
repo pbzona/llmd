@@ -241,14 +241,16 @@ describe("extractPlainText", () => {
 
   test("decodes entities the way a browser would", () => {
     const text = extractPlainText(
-      "Caf&eacute; &mdash; a &lt;b&gt; &copy; &#169; &#xA9; x&amp;lt;y"
+      "Caf&eacute; &mdash; a &lt;b&gt; &copy; &#169; &#xA9; x&amp;lt;y &alpha; &Eacute;&yuml;&nbsp;z"
     );
     // Known named, numeric and hex entities are decoded.
-    expect(text).toContain("\u2014 a <b> \u00a9 \u00a9 \u00a9");
+    expect(text).toContain("Caf\u00e9 \u2014 a <b> \u00a9 \u00a9 \u00a9");
+    // The Latin-1 table is case-sensitive and covers its whole range.
+    expect(text).toContain("\u00c9\u00ff\u00a0z");
     // An escaped entity decodes exactly one level.
     expect(text).toContain("x&lt;y");
     // Unknown entities are left as written rather than dropped.
-    expect(text).toContain("Caf&eacute;");
+    expect(text).toContain("&alpha;");
   });
 
   test("drops script, style and comment content", () => {
