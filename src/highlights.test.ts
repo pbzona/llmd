@@ -16,6 +16,7 @@ import {
   getResourceByPath,
   initializeHighlightsSchema,
   resolveCacheDirectory,
+  updateHighlightNotes,
   updateResourceBackup,
 } from "./highlights";
 import type { DatabaseHandle } from "./types";
@@ -171,6 +172,25 @@ describe("highlight CRUD", () => {
 
     expect(deleteHighlight(db, id)).toBe(1);
     expect(getHighlightsByResource(db, "resource-1")).toHaveLength(0);
+  });
+
+  test("updateHighlightNotes replaces and clears the note", () => {
+    const db = createTestDatabase();
+    insertTestResource(db, "resource-1", "/test/file.md", "file");
+    const id = createHighlight({ db, resourceId: "resource-1", ...anchorFor("text"), notes: "a" });
+
+    expect(updateHighlightNotes(db, id, "b")).toBe(1);
+    expect(getHighlightsByResource(db, "resource-1")[0]?.notes).toBe("b");
+
+    expect(updateHighlightNotes(db, id, null)).toBe(1);
+    expect(getHighlightsByResource(db, "resource-1")[0]?.notes).toBeNull();
+    // The anchor itself is untouched.
+    expect(getHighlightsByResource(db, "resource-1")[0]?.exact).toBe("text");
+  });
+
+  test("updateHighlightNotes returns 0 when the highlight does not exist", () => {
+    const db = createTestDatabase();
+    expect(updateHighlightNotes(db, "does-not-exist", "note")).toBe(0);
   });
 
   test("deleteHighlight returns 0 when the highlight does not exist", () => {

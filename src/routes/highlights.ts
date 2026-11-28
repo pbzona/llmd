@@ -12,6 +12,7 @@ import {
   getHighlightsByDirectory,
   getHighlightsByResource,
   getResourceByPath,
+  updateHighlightNotes,
   updateResourceBackup,
 } from "../highlights";
 import { parseJsonBody, resolveSafePath, sendJson } from "../http-utils";
@@ -59,6 +60,24 @@ type CreateHighlightInput = {
 const isOptionalString = (value: unknown): value is string | undefined =>
   value === undefined || typeof value === "string";
 
+// Pure function: describe what is wrong with a note value, or null when it is
+// acceptable (absent, null, or a string within the length limit).
+const describeNoteProblem = (notes: unknown): string | null => {
+  if (notes === undefined || notes === null) {
+    return null;
+  }
+  if (typeof notes !== "string") {
+    return "notes must be a string";
+  }
+  return notes.length > MAX_NOTES_LENGTH
+    ? `Note is too long (max ${MAX_NOTES_LENGTH} characters)`
+    : null;
+};
+
+// Pure function: trim a validated note; blank or absent notes become null.
+const normalizeNote = (notes: unknown): string | null =>
+  (typeof notes === "string" ? notes.trim() : "") || null;
+
 // Pure function: validate a create-highlight request body. Returns the
 // normalized input, or an error message describing the first problem.
 export const parseCreateHighlightBody = (body: unknown): CreateHighlightInput | string => {
@@ -76,11 +95,9 @@ export const parseCreateHighlightBody = (body: unknown): CreateHighlightInput | 
   if (!(isOptionalString(prefix) && isOptionalString(suffix))) {
     return "prefix and suffix must be strings";
   }
-  if (!(notes === undefined || notes === null || typeof notes === "string")) {
-    return "notes must be a string";
-  }
-  if (typeof notes === "string" && notes.length > MAX_NOTES_LENGTH) {
-    return `Note is too long (max ${MAX_NOTES_LENGTH} characters)`;
+  const noteProblem = describeNoteProblem(notes);
+  if (noteProblem) {
+    return noteProblem;
   }
 
   return {
@@ -89,8 +106,24 @@ export const parseCreateHighlightBody = (body: unknown): CreateHighlightInput | 
     // Context is only a disambiguation hint; keep the part nearest the quote.
     prefix: (prefix ?? "").slice(-CONTEXT_LENGTH),
     suffix: (suffix ?? "").slice(0, CONTEXT_LENGTH),
-    notes: notes?.trim() || undefined,
+    notes: normalizeNote(notes) ?? undefined,
   };
+};
+
+// Pure function: validate an update-highlight request body. `notes` must be
+// present: a string replaces the note, null (or a blank string) clears it.
+export const parseUpdateHighlightBody = (body: unknown): { notes: string | null } | string => {
+  const { notes } = (body ?? {}) as Record<string, unknown>;
+
+  if (notes === undefined) {
+    return "Missing required field: notes";
+  }
+  const noteProblem = describeNoteProblem(notes);
+  if (noteProblem) {
+    return noteProblem;
+  }
+
+  return { notes: normalizeNote(notes) };
 };
 
 // Side effect: whether `absolutePath` is an existing regular file.
@@ -208,6 +241,39 @@ export const handleGetDirectoryHighlights = (
   } catch (err) {
     console.error("[highlights] Failed to get directory highlights:", err);
     sendJson(res, 500, { error: "Failed to get directory highlights" });
+  }
+};
+
+// PATCH /api/highlights/:id - Replace (or clear) a highlight's note
+export const handleUpdateHighlight = async (
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: RouteContext,
+  highlightId: string
+): Promise<void> => {
+  let body: unknown;
+  try {
+    body = await parseJsonBody(req);
+  } catch {
+    sendJson(res, 400, { error: "Invalid request body" });
+    return;
+  }
+
+  try {
+    const input = parseUpdateHighlightBody(body);
+    if (typeof input === "string") {
+      sendJson(res, 400, { error: input });
+      return;
+    }
+
+    if (updateHighlightNotes(ctx.db, highlightId, input.notes) === 0) {
+      sendJson(res, 404, { error: "Highlight not found" });
+      return;
+    }
+    sendJson(res, 204, {});
+  } catch (err) {
+    console.error("[highlights] Failed to update highlight:", err);
+    sendJson(res, 500, { error: "Failed to update highlight" });
   }
 };
 

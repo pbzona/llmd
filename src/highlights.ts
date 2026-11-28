@@ -224,6 +224,18 @@ export const getHighlightsByDirectory = (
   }));
 };
 
+// Side effect: replace a highlight's note (null clears it). Returns the number
+// of rows updated.
+export const updateHighlightNotes = (
+  db: DatabaseHandle,
+  highlightId: string,
+  notes: string | null
+): number => {
+  const stmt = db.prepare("UPDATE highlights SET notes = ? WHERE id = ?");
+  const result = stmt.run(notes, highlightId);
+  return result?.changes ?? 0;
+};
+
 // Side effect: delete highlight. Returns the number of rows deleted.
 export const deleteHighlight = (db: DatabaseHandle, highlightId: string): number => {
   const stmt = db.prepare("DELETE FROM highlights WHERE id = ?");

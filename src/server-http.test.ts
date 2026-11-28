@@ -189,6 +189,37 @@ describe("Highlights API", () => {
     expect(outside.status).toBe(403);
   });
 
+  test("edits and clears a highlight's note", async () => {
+    const create = await createHighlight({ resourcePath: "readme.md", exact: "Hello", notes: "a" });
+    const { id } = (await create.json()) as { id: string };
+
+    const patchNote = (target: string, body: unknown): Promise<Response> =>
+      fetch(`${baseUrl}/api/highlights/${target}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const readNote = async (): Promise<string | null | undefined> => {
+      const list = await fetch(`${baseUrl}/api/highlights/resource?path=readme.md`);
+      const { highlights } = (await list.json()) as {
+        highlights: Array<{ id: string; notes: string | null }>;
+      };
+      return highlights.find((h) => h.id === id)?.notes;
+    };
+
+    expect((await patchNote(id, { notes: " edited " })).status).toBe(204);
+    expect(await readNote()).toBe("edited");
+
+    expect((await patchNote(id, { notes: null })).status).toBe(204);
+    expect(await readNote()).toBeNull();
+
+    expect((await patchNote(id, {})).status).toBe(400);
+    expect((await patchNote(id, { notes: 5 })).status).toBe(400);
+    expect((await patchNote("does-not-exist", { notes: "x" })).status).toBe(404);
+
+    await fetch(`${baseUrl}/api/highlights/${id}`, { method: "DELETE" });
+  });
+
   test("highlights page deep-links to each highlight and flags stale ones", async () => {
     const found = await createHighlight({ resourcePath: "readme.md", exact: "quick brown" });
     const gone = await createHighlight({ resourcePath: "readme.md", exact: "slow green turtle" });

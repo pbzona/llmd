@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { CONTEXT_LENGTH } from "../anchor";
-import { parseCreateHighlightBody } from "./highlights";
+import { parseCreateHighlightBody, parseUpdateHighlightBody } from "./highlights";
 
 describe("parseCreateHighlightBody", () => {
   test("accepts a minimal body and defaults the context", () => {
@@ -54,5 +54,26 @@ describe("parseCreateHighlightBody", () => {
     const base = { resourcePath: "a.md", exact: "quote" };
     expect(typeof parseCreateHighlightBody({ ...base, exact: "a".repeat(20_001) })).toBe("string");
     expect(typeof parseCreateHighlightBody({ ...base, notes: "a".repeat(10_001) })).toBe("string");
+  });
+});
+
+describe("parseUpdateHighlightBody", () => {
+  test("accepts a note, trimming it", () => {
+    expect(parseUpdateHighlightBody({ notes: "  updated  " })).toEqual({ notes: "updated" });
+  });
+
+  test("null or a blank string clears the note", () => {
+    expect(parseUpdateHighlightBody({ notes: null })).toEqual({ notes: null });
+    expect(parseUpdateHighlightBody({ notes: "   " })).toEqual({ notes: null });
+  });
+
+  test("requires the notes field, so an empty body cannot clear a note", () => {
+    expect(typeof parseUpdateHighlightBody({})).toBe("string");
+    expect(typeof parseUpdateHighlightBody(null)).toBe("string");
+  });
+
+  test("rejects non-string and oversized notes", () => {
+    expect(typeof parseUpdateHighlightBody({ notes: 5 })).toBe("string");
+    expect(typeof parseUpdateHighlightBody({ notes: "a".repeat(10_001) })).toBe("string");
   });
 });

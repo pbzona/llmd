@@ -2,12 +2,13 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isLocalRequest, parseJsonBody, resolveSafePath, sendJson, sendText } from "../http-utils";
-import type { Config, EventService } from "../types";
+import type { Config, DatabaseHandle, EventService } from "../types";
 import {
   handleCreateHighlight,
   handleDeleteHighlight,
   handleGetDirectoryHighlights,
   handleGetResourceHighlights,
+  handleUpdateHighlight,
 } from "./highlights";
 
 // Prefix for highlight-scoped routes (used for ID extraction).
@@ -132,6 +133,22 @@ const handleMarkdownRoute = async (ctx: RouteContext): Promise<boolean> => {
   return false;
 };
 
+// Handle PATCH / DELETE /api/highlights/:id
+const handleHighlightItemRoute = async (ctx: RouteContext, db: DatabaseHandle): Promise<void> => {
+  const highlightId = ctx.pathname.slice(HIGHLIGHTS_PREFIX.length);
+  if (!highlightId || highlightId.includes("/")) {
+    sendText(ctx.res, 400, "Invalid highlight ID");
+    return;
+  }
+
+  const routeCtx = { config: ctx.config, db };
+  if (ctx.req.method === "PATCH") {
+    await handleUpdateHighlight(ctx.req, ctx.res, routeCtx, highlightId);
+    return;
+  }
+  handleDeleteHighlight(ctx.res, routeCtx, highlightId);
+};
+
 // Handle highlights API routes
 const handleHighlightsRoute = async (ctx: RouteContext): Promise<boolean> => {
   if (!ctx.pathname.startsWith("/api/highlights")) {
@@ -163,15 +180,10 @@ const handleHighlightsRoute = async (ctx: RouteContext): Promise<boolean> => {
     return true;
   }
 
-  // Delete highlight
-  if (ctx.pathname.startsWith(HIGHLIGHTS_PREFIX) && ctx.req.method === "DELETE") {
-    const highlightId = ctx.pathname.slice(HIGHLIGHTS_PREFIX.length);
-    if (!highlightId || highlightId.includes("/")) {
-      sendText(ctx.res, 400, "Invalid highlight ID");
-      return true;
-    }
-
-    handleDeleteHighlight(ctx.res, { config: ctx.config, db }, highlightId);
+  // Update or delete a single highlight
+  const isItemMethod = ctx.req.method === "PATCH" || ctx.req.method === "DELETE";
+  if (ctx.pathname.startsWith(HIGHLIGHTS_PREFIX) && isItemMethod) {
+    await handleHighlightItemRoute(ctx, db);
     return true;
   }
 
