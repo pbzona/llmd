@@ -1,5 +1,6 @@
 // Highlights page template generation
 
+import { relative, sep } from "node:path";
 import { escapeAttr, escapeHtml } from "./escape";
 import { baseLayout } from "./template";
 import type { Config, MarkdownFile } from "./types";
@@ -16,7 +17,6 @@ export type HighlightView = {
 
 // Options for highlights page generation
 type HighlightsPageOptions = {
-  directory: string;
   config: Config;
   files: MarkdownFile[];
   clientScript?: string;
@@ -44,14 +44,18 @@ const getFileName = (path: string): string => {
   return parts.at(-1) ?? path;
 };
 
-// Helper: make path relative to directory
-const getRelativePath = (absolutePath: string, directory: string): string =>
-  absolutePath.startsWith(directory) ? absolutePath.slice(directory.length + 1) : absolutePath;
+// Pure function: path of a file relative to the served root, using URL-style
+// separators (/view/ URLs are always relative to the served root).
+const getRelativePath = (absolutePath: string, rootDirectory: string): string =>
+  relative(rootDirectory, absolutePath).split(sep).join("/");
 
 // Helper: render a single highlight card
-const renderHighlightCard = (h: HighlightView, directory: string): string => {
+const renderHighlightCard = (h: HighlightView, rootDirectory: string): string => {
   const fileName = escapeHtml(getFileName(h.resourcePath));
-  const relativePath = getRelativePath(h.resourcePath, directory);
+  const relativePath = getRelativePath(h.resourcePath, rootDirectory);
+  // Deep-link to the highlight itself when it can still be found in the file.
+  const fragment = h.isStale ? "" : `#highlight-${encodeURIComponent(h.id)}`;
+  const viewUrl = `/view/${encodePath(relativePath)}${fragment}`;
   const staleClass = h.isStale ? "highlight-card-stale" : "";
   const staleBadge = h.isStale
     ? '<span style="display: inline-block; padding: 2px 8px; background: rgba(244, 67, 54, 0.2); border: 1px solid rgba(244, 67, 54, 0.4); border-radius: 4px; font-size: 11px; font-weight: 600; color: #f44336; text-transform: uppercase; margin-left: 8px;">Stale</span>'
@@ -60,7 +64,7 @@ const renderHighlightCard = (h: HighlightView, directory: string): string => {
   const staleWarning = h.isStale
     ? `<div style="padding: 12px; background: rgba(244, 67, 54, 0.1); border: 1px solid rgba(244, 67, 54, 0.3); border-radius: 6px; margin-top: 12px; font-size: 13px; line-height: 1.5;">
         <strong style="color: #f44336;">This highlight is stale</strong><br>
-        The file has changed since this highlight was created, so it is no longer shown inline in the document.
+        The highlighted text can no longer be found in the file, so it is not shown inline in the document.
       </div>`
     : "";
 
@@ -75,7 +79,7 @@ const renderHighlightCard = (h: HighlightView, directory: string): string => {
     <div class="highlight-card ${staleClass}" style="padding: 20px; background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 16px; transition: border-color 0.2s;">
       <div style="margin-bottom: 12px;">
         <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
-          <a href="/view/${escapeAttr(encodePath(relativePath))}" style="color: var(--accent); text-decoration: none; font-weight: 600; font-size: 14px;">
+          <a href="${escapeAttr(viewUrl)}" title="${escapeAttr(relativePath)}" style="color: var(--accent); text-decoration: none; font-weight: 600; font-size: 14px;">
             ${fileName}
           </a>
           ${staleBadge}
@@ -84,9 +88,7 @@ const renderHighlightCard = (h: HighlightView, directory: string): string => {
           Created ${formatDate(h.createdAt)}
         </div>
       </div>
-      <div style="padding: 16px; background: var(--bg); border-left: 3px solid var(--accent); border-radius: 4px; font-size: 14px; line-height: 1.6;">
-        ${escapeHtml(h.exact)}
-      </div>
+      <div style="padding: 16px; background: var(--bg); border-left: 3px solid var(--accent); border-radius: 4px; font-size: 14px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere;">${escapeHtml(h.exact)}</div>
       ${notesBlock}
       ${staleWarning}
       <div style="margin-top: 12px; display: flex; gap: 8px;">
@@ -103,7 +105,7 @@ const renderHighlightCard = (h: HighlightView, directory: string): string => {
 };
 
 // Helper: generate highlights content
-const generateHighlightsContent = (highlights: HighlightView[], directory: string): string => {
+const generateHighlightsContent = (highlights: HighlightView[], rootDirectory: string): string => {
   if (highlights.length === 0) {
     return `
       <div style="padding: 60px 20px; text-align: center;">
@@ -112,7 +114,7 @@ const generateHighlightsContent = (highlights: HighlightView[], directory: strin
     `;
   }
 
-  const cards = highlights.map((h) => renderHighlightCard(h, directory)).join("");
+  const cards = highlights.map((h) => renderHighlightCard(h, rootDirectory)).join("");
 
   return `
     <div style="padding: 40px; max-width: 900px; margin: 0 auto;">
@@ -152,8 +154,8 @@ const DELETE_SCRIPT = `
 
 // Public function: generate highlights page
 export const generateHighlightsPage = (options: HighlightsPageOptions): string => {
-  const { directory, config, files, clientScript, highlights } = options;
-  const content = generateHighlightsContent(highlights, directory);
+  const { config, files, clientScript, highlights } = options;
+  const content = generateHighlightsContent(highlights, config.directory);
 
   return baseLayout({
     content,

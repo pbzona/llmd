@@ -225,7 +225,6 @@ const handleHighlightsPage = async (params: {
 
     const { generateHighlightsPage } = await import("./highlights-template");
     const html = generateHighlightsPage({
-      directory,
       config,
       files,
       clientScript,
