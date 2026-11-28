@@ -290,6 +290,25 @@ export const getResourceByPath = (
   };
 };
 
+// Side effect: get the resource row for a file, creating it when the file has
+// not been registered yet (e.g. it was added after the startup scan, or the
+// scan has not finished). Returns null only if the row cannot be created.
+export const ensureFileResource = (
+  db: DatabaseHandle,
+  path: string
+): ReturnType<typeof getResourceByPath> => {
+  const existing = getResourceByPath(db, path);
+  if (existing) {
+    return existing;
+  }
+
+  db.prepare(
+    "INSERT OR IGNORE INTO resources (id, path, type, created_at) VALUES (?, ?, 'file', ?)"
+  ).run(generateId(), path, Date.now());
+
+  return getResourceByPath(db, path);
+};
+
 // Side effect: check if directory has highlights
 export const directoryHasHighlights = (db: DatabaseHandle, directoryPath: string): boolean => {
   const stmt = db.prepare(`
@@ -324,8 +343,13 @@ export const generateMarkdownExport = (
       const fileName = basename(h.resourcePath);
       const date = formatIsoDate(h.createdAt);
       const notesSection = h.notes ? `\n\n**Note:**\n${h.notes}\n` : "";
+      // Quote every line so a multi-line highlight stays inside the blockquote.
+      const quote = h.exact
+        .split("\n")
+        .map((line) => (line ? `> ${line}` : ">"))
+        .join("\n");
 
-      return `## ${fileName}\n\n**Created:** ${date}\n\n> ${h.exact}${notesSection}`;
+      return `## ${fileName}\n\n**Created:** ${date}\n\n${quote}${notesSection}`;
     })
     .join("\n\n---\n\n");
 

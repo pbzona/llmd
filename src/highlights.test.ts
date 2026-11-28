@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,6 +8,8 @@ import {
   createHighlight,
   deleteHighlight,
   directoryHasHighlights,
+  ensureFileResource,
+  generateMarkdownExport,
   getDirectoryPath,
   getHighlightsByDirectory,
   getHighlightsByResource,
@@ -201,19 +203,72 @@ describe("highlight CRUD", () => {
   });
 });
 
+describe("ensureFileResource", () => {
+  test("returns the existing resource without creating a duplicate", () => {
+    const db = createTestDatabase();
+    insertTestResource(db, "resource-1", "/test/file.md", "file");
+
+    expect(ensureFileResource(db, "/test/file.md")?.id).toBe("resource-1");
+    const count = db.prepare("SELECT COUNT(*) as c FROM resources").get() as { c: number };
+    expect(count.c).toBe(1);
+  });
+
+  test("creates a file resource that highlights can attach to", () => {
+    const db = createTestDatabase();
+
+    const resource = ensureFileResource(db, "/test/new.md");
+    expect(resource?.path).toBe("/test/new.md");
+    expect(resource?.type).toBe("file");
+    expect(ensureFileResource(db, "/test/new.md")?.id).toBe(resource?.id);
+
+    createHighlight({ db, resourceId: resource?.id ?? "", ...anchorFor("hello") });
+    expect(getHighlightsByDirectory(db, "/test")).toHaveLength(1);
+  });
+});
+
+describe("generateMarkdownExport", () => {
+  test("keeps every line of a multi-line highlight inside the blockquote", () => {
+    const content = generateMarkdownExport(
+      [
+        {
+          resourcePath: "/docs/guide.md",
+          exact: "first line\n\nthird line",
+          notes: "a note",
+          createdAt: 0,
+        },
+      ],
+      "/docs"
+    );
+
+    expect(content).toContain("## guide.md");
+    expect(content).toContain("> first line\n>\n> third line");
+    expect(content).toContain("**Note:**\na note");
+  });
+});
+
 describe("file operations", () => {
   test("backupFile creates a backup in the cache directory", () => {
     const testDir = join(tmpdir(), `llmd-test-${Date.now()}`);
     const testFile = join(testDir, "test.md");
+    // Point the archive at a temp dir so the test never writes to the real one.
+    const previousCache = process.env.XDG_CACHE_HOME;
+    process.env.XDG_CACHE_HOME = join(testDir, "cache");
     try {
       mkdirSync(testDir, { recursive: true });
       writeFileSync(testFile, "Test content");
 
       const backupPath = backupFile(testFile, "resource-123", 1_234_567_890);
+      expect(backupPath.startsWith(resolveCacheDirectory())).toBe(true);
       expect(backupPath).toContain("resource-123");
       expect(backupPath).toContain("1234567890");
       expect(backupPath).toContain("test.md");
+      expect(readFileSync(backupPath, "utf-8")).toBe("Test content");
     } finally {
+      if (previousCache === undefined) {
+        Reflect.deleteProperty(process.env, "XDG_CACHE_HOME");
+      } else {
+        process.env.XDG_CACHE_HOME = previousCache;
+      }
       rmSync(testDir, { recursive: true, force: true });
     }
   });

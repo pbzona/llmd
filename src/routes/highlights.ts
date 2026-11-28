@@ -1,12 +1,14 @@
 // API routes for highlights management
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { CONTEXT_LENGTH } from "../anchor";
 import {
   backupFile,
   computeFileHash,
   createHighlight,
   deleteHighlight,
+  ensureFileResource,
   getHighlightsByDirectory,
   getHighlightsByResource,
   getResourceByPath,
@@ -41,35 +43,97 @@ const backupOnFirstHighlight = (
   }
 };
 
+// Limits on stored highlight fields.
+const MAX_EXACT_LENGTH = 20_000;
+const MAX_NOTES_LENGTH = 10_000;
+
+// A validated create-highlight request body.
+type CreateHighlightInput = {
+  resourcePath: string;
+  exact: string;
+  prefix: string;
+  suffix: string;
+  notes?: string;
+};
+
+const isOptionalString = (value: unknown): value is string | undefined =>
+  value === undefined || typeof value === "string";
+
+// Pure function: validate a create-highlight request body. Returns the
+// normalized input, or an error message describing the first problem.
+export const parseCreateHighlightBody = (body: unknown): CreateHighlightInput | string => {
+  const { resourcePath, exact, prefix, suffix, notes } = (body ?? {}) as Record<string, unknown>;
+
+  if (!(typeof resourcePath === "string" && resourcePath)) {
+    return "Missing required field: resourcePath";
+  }
+  if (!(typeof exact === "string" && exact.trim())) {
+    return "Missing required field: exact";
+  }
+  if (exact.length > MAX_EXACT_LENGTH) {
+    return `Highlight is too long (max ${MAX_EXACT_LENGTH} characters)`;
+  }
+  if (!(isOptionalString(prefix) && isOptionalString(suffix))) {
+    return "prefix and suffix must be strings";
+  }
+  if (!(notes === undefined || notes === null || typeof notes === "string")) {
+    return "notes must be a string";
+  }
+  if (typeof notes === "string" && notes.length > MAX_NOTES_LENGTH) {
+    return `Note is too long (max ${MAX_NOTES_LENGTH} characters)`;
+  }
+
+  return {
+    resourcePath,
+    exact,
+    // Context is only a disambiguation hint; keep the part nearest the quote.
+    prefix: (prefix ?? "").slice(-CONTEXT_LENGTH),
+    suffix: (suffix ?? "").slice(0, CONTEXT_LENGTH),
+    notes: notes?.trim() || undefined,
+  };
+};
+
+// Side effect: whether `absolutePath` is an existing regular file.
+const isExistingFile = (absolutePath: string): boolean => {
+  try {
+    return statSync(absolutePath).isFile();
+  } catch {
+    return false;
+  }
+};
+
 // POST /api/highlights - Create a new text-quote-anchored highlight
 export const handleCreateHighlight = async (
   req: IncomingMessage,
   res: ServerResponse,
   ctx: RouteContext
 ): Promise<void> => {
+  let body: unknown;
   try {
-    const body = (await parseJsonBody(req)) as {
-      resourcePath: string;
-      exact: string;
-      prefix?: string;
-      suffix?: string;
-      notes?: string;
-    };
+    body = await parseJsonBody(req);
+  } catch {
+    sendJson(res, 400, { error: "Invalid request body" });
+    return;
+  }
 
-    if (!(body.resourcePath && body.exact)) {
-      sendJson(res, 400, { error: "Missing required fields (resourcePath, exact)" });
+  try {
+    const input = parseCreateHighlightBody(body);
+    if (typeof input === "string") {
+      sendJson(res, 400, { error: input });
       return;
     }
 
-    const absolutePath = resolveSafePath(ctx.config.directory, body.resourcePath);
+    const absolutePath = resolveSafePath(ctx.config.directory, input.resourcePath);
     if (!absolutePath) {
       sendJson(res, 403, { error: "Path outside served directory" });
       return;
     }
 
-    const resource = getResourceByPath(ctx.db, absolutePath);
+    // The resource row normally exists already (startup scan / view event),
+    // but create it on demand so highlighting never depends on that timing.
+    const resource = isExistingFile(absolutePath) ? ensureFileResource(ctx.db, absolutePath) : null;
     if (!resource) {
-      sendJson(res, 404, { error: "Resource not found" });
+      sendJson(res, 404, { error: "File not found" });
       return;
     }
 
@@ -78,10 +142,10 @@ export const handleCreateHighlight = async (
     const highlightId = createHighlight({
       db: ctx.db,
       resourceId: resource.id,
-      exact: body.exact,
-      prefix: body.prefix ?? "",
-      suffix: body.suffix ?? "",
-      notes: body.notes,
+      exact: input.exact,
+      prefix: input.prefix,
+      suffix: input.suffix,
+      notes: input.notes,
     });
 
     sendJson(res, 201, { id: highlightId });
