@@ -26,9 +26,25 @@ and ambiguous re-anchoring).
 - `src/highlights.ts` — SQLite storage and the schema migration.
 - `src/routes/highlights.ts` — HTTP API (create / read / delete).
 - `src/client/highlight-renderer.ts` — canonical-text extraction from the
-  `.markdown-body` DOM, and painting (splitting text nodes and wrapping the
-  matched ranges in `<mark>`).
-- `src/client/highlights.ts` — selection → anchor creation, and fetch → paint.
+  `.markdown-body` DOM, selection → canonical offsets, and painting (splitting
+  text nodes and wrapping the matched ranges in `<mark>`).
+- `src/client/highlights.ts` — selection → anchor creation, fetch → paint, and
+  the create / details popups.
+- `src/client/highlights-summary.ts` — the per-document summary box.
+- `src/markdown.ts` (`extractPlainText`) — the server's DOM-free approximation
+  of the canonical text, used only for the stale flag on the highlights page.
+
+## Canonical text
+
+The canonical text is the concatenation, in document order, of every text node
+under `.markdown-body`, **excluding** text that is not document content:
+`<script>` / `<style>` bodies from raw HTML, and UI that llmd injects into the
+rendered markdown (`.copy-button`). Anything added to the rendered markdown by
+client code must be added to that exclusion list (`NON_DOCUMENT_SELECTOR`), or
+its text ends up inside anchors.
+
+Selections are converted to canonical offsets through the same text-node map
+used for painting (never `Range.toString()`), so both sides always agree.
 
 ## Lifecycle
 
@@ -43,8 +59,15 @@ buildAnchor(canonicalText, start, end) → { exact, prefix, suffix }
         ↓
 POST /api/highlights { resourcePath, exact, prefix, suffix, notes }
         ↓
-Server stores the anchor (no source scanning, no offsets)
+Server validates and stores the anchor (no source scanning, no offsets)
+        ↓
+Client re-fetches the file's highlights and repaints in place (no reload)
 ```
+
+The selection is clamped to `.markdown-body` and trimmed of surrounding
+whitespace before the anchor is built. The server creates the file's
+`resources` row on demand, so highlighting does not depend on the startup scan
+or a prior view event.
 
 ### Render
 
@@ -55,20 +78,38 @@ Client fetches the file's anchors
         ↓
 For each anchor: resolveAnchor(renderedText, anchor)
         ↓
-Non-overlapping resolved ranges are painted as <mark> elements
+Resolved ranges are painted as <mark> elements, longest first
 Unresolved anchors are reported as stale (shown in the summary / highlights page)
 ```
+
+Painting only splits text nodes, so canonical offsets never move while marks
+are added. Overlapping highlights therefore need no special casing: a later
+(shorter) range simply wraps the text nodes inside an earlier mark, producing
+nested `<mark>` elements with the shorter highlight innermost (and so the one
+that receives clicks). Whitespace-only text nodes with no layout box — the
+newlines between block elements — are skipped, so a `<mark>` is never inserted
+directly under a `<ul>`, `<table>`, etc.
+
+`/view/<file>#highlight-<id>` scrolls to a highlight once painting is done; the
+highlights page links to it.
 
 ### Resolution
 
 `resolveAnchor`:
 
-1. Find every occurrence of `exact` in the text.
-2. None → `null` (stale).
-3. Exactly one → that range.
-4. Several → score each by how much of the stored `prefix`/`suffix` matches the
+1. Collapse every whitespace run to a single space in both the text and the
+   anchor (keeping a map back to original offsets), and trim `exact`.
+2. Find every occurrence of `exact` in the text.
+3. None → `null` (stale).
+4. Exactly one → that range.
+5. Several → score each by how much of the stored `prefix`/`suffix` matches the
    surrounding text, and pick the best. This disambiguates duplicates and
    survives edits elsewhere in the file.
+
+Whitespace-insensitive matching means a re-wrapped paragraph still resolves,
+and it absorbs the whitespace differences between the browser's text and the
+server's approximation of it. The returned range is in offsets of the original
+(uncollapsed) text. Stored anchors are kept verbatim.
 
 ## Schema
 
@@ -97,3 +138,7 @@ rewrite).
   highlights. Keying resources by relative path + content hash is a possible
   future improvement.
 - Highlights are single-file; there are no categories or colors yet.
+- Notes are immutable (there is no update endpoint).
+- The server-side text approximation decodes numeric entities and a table of
+  common named ones; an unlisted named entity inside a highlight makes the
+  highlights page report it stale even though the client paints it.

@@ -5,6 +5,48 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Overlapping highlights are now painted (nested, with the overlap drawn
+  darker) instead of the later one silently never appearing
+- Files with spaces or non-ASCII characters in their path can be highlighted
+  again (the client sent the percent-encoded path, which matched no file)
+- The code block **Copy** button text no longer leaks into highlight anchors,
+  which made those highlights show as stale on the highlights page
+- `#highlight-<id>` deep links now scroll to the highlight (they ran before
+  highlights were painted), and the highlights page links to them
+- Highlights page links are relative to the served root, so they still work
+  when the page is scoped to a subdirectory
+- A highlight spanning list items or table cells no longer inserts `<mark>`
+  elements directly inside `<ul>` / `<table>`
+- Creating a highlight no longer fails with "Resource not found" for files
+  added after startup or before the startup scan finishes
+- The highlights page no longer reports a highlight as stale because of
+  hand-written entities such as `&mdash;` / `&nbsp;` in the source
+- `llmd export` keeps every line of a multi-line highlight inside its blockquote
+- Tests no longer write file backups into the real `~/.cache/llmd` archive
+
+### Changed
+
+- Anchor resolution ignores whitespace differences, so re-wrapping a paragraph
+  no longer makes its highlights stale
+- Creating or deleting a highlight repaints in place instead of reloading the
+  page; failures are shown in the popup instead of only in the console
+- The create popup is positioned next to the selection (it used to cover it),
+  stays inside the viewport, and also appears for keyboard selections
+- Selections are trimmed of surrounding whitespace and clamped to the document
+- `POST /api/highlights` validates its body and returns `400` with a message
+  for blank or oversized fields
+- No highlight UI is offered when the tracking service is disabled
+
+### Added
+
+- Delete a highlight from its popup in the document (two-click confirm)
+- Stale highlights in the summary box open their note, so they can be reviewed
+  and deleted without leaving the document
+
 ## [0.7.1] - 2026-07-21
 
 ### Added

@@ -24,26 +24,36 @@ surroundings.
 ### Creating highlights
 
 1. Open any markdown file in llmd.
-2. Select the text you want to highlight with your mouse.
-3. A popup appears near your selection with an optional note field and a
-   **Create Highlight** button (and a × to dismiss).
+2. Select the text you want to highlight (mouse, or Shift+arrow keys).
+3. A popup appears next to your selection with an optional note field and a
+   **Create Highlight** button (× or Esc dismisses it).
 4. Add a note (optional) and click **Create Highlight**.
 
-The highlight is saved and painted with your theme's highlight color.
+The highlight is saved and painted in place with your theme's highlight color;
+the page does not reload. If it cannot be saved, the popup stays open and shows
+the reason.
+
+A selection can cross formatting, list items, paragraphs and code blocks.
+Leading and trailing whitespace is trimmed, and highlights may overlap: the
+overlapping part is drawn slightly darker and the shorter highlight is the one
+you get when you click there.
 
 ### Viewing highlights
 
 **On the page**
 
 - Highlights are painted in the rendered document after it loads.
-- Click a highlight to view its note.
+- Click a highlight to view its note or delete it (**Delete highlight**, then
+  click again to confirm).
 - A summary box above the document lists every highlight in the file; click one
-  to scroll to it.
+  to scroll to it. Stale highlights are listed too, struck through; clicking
+  one opens its note so it can be reviewed and deleted.
 
 **On the highlights page** (sidebar → Admin → Highlights)
 
 - Lists all highlights in the current directory.
-- Shows which file each highlight belongs to.
+- Shows which file each highlight belongs to; the file name links straight to
+  the highlight in the document (`/view/<file>#highlight-<id>`).
 - Marks highlights whose text can no longer be found as **stale**.
 
 ### Stale highlights
@@ -54,10 +64,15 @@ current rendered text:
 - **Found** – the quoted text still exists (context disambiguates duplicates) →
   the highlight is painted normally.
 - **Not found** – the quoted text is gone → the highlight is shown as **stale**
-  on the highlights page and is not painted in the document.
+  in the summary box and on the highlights page, and is not painted in the
+  document.
 
-Staleness is display-only. Highlights are **never** deleted automatically; use
-the Delete button on the highlights page to remove one.
+Matching ignores whitespace differences, so re-wrapping a paragraph (or
+changing indentation) does not make a highlight stale; changing its words does.
+
+Staleness is display-only. Highlights are **never** deleted automatically;
+delete one from its popup in the document or with the Delete button on the
+highlights page.
 
 ### File backups
 
@@ -86,11 +101,16 @@ A `schema_version` table tracks migrations.
 - Anchors are resolved against the document's **rendered plain text** (the text
   content of the rendered markdown), not the markdown source. This avoids the
   code-fence, heading, and table-of-contents corruption that source-offset
-  injection caused.
+  injection caused. Text that llmd adds to the page itself (such as the code
+  block **Copy** buttons) is not part of that text.
 - Resolution and painting happen **on the client**, against the live DOM, after
   the page renders. The server sends clean HTML and stores/serves anchors only.
-- The server performs the same resolution when rendering the highlights page, to
-  compute the stale indicator.
+- The server runs the same resolver when rendering the highlights page, to
+  compute the stale indicator. It has no DOM, so it resolves against an
+  approximation of the rendered text (markup stripped, entities decoded). The
+  two agree except for unusual raw HTML, e.g. a rare named entity such as
+  `&eacute;` inside the highlighted text, which the highlights page may report
+  as stale while the document still paints it.
 
 ## API
 
@@ -108,7 +128,11 @@ All endpoints are restricted to local (loopback) requests.
 }
 ```
 
-Response: `{ "id": "…" }`
+Response: `201` with `{ "id": "…" }`. Only `resourcePath` and `exact` are
+required. Errors are returned as `{ "error": "…" }`: `400` for an invalid body
+(missing/blank `exact`, non-string fields, `exact` over 20,000 or `notes` over
+10,000 characters), `403` for a path outside the served directory, and `404`
+when the file does not exist.
 
 ### `GET /api/highlights/resource?path=…`
 
@@ -153,7 +177,11 @@ Archive location: `~/.cache/llmd/file-backups/`.
 
 ## Limitations
 
-- A highlight is scoped to a single file.
-- If the exact quoted text is removed, the highlight becomes stale (it is not
-  re-anchored to different text).
+- A highlight is scoped to a single file, and is tied to the file's path:
+  moving or renaming the file orphans its highlights.
+- If the quoted text is removed or reworded, the highlight becomes stale (it is
+  not re-anchored to different text). If the same text still appears elsewhere
+  in the file, the highlight follows it there.
+- A note cannot be edited after the highlight is created; delete the highlight
+  and create it again.
 - No highlight categories or colors yet.
