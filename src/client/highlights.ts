@@ -1,10 +1,9 @@
 // Client-side highlights: selection -> anchor creation, and fetch -> paint.
 
-import { buildAnchor } from "../anchor";
+import { type Anchor, buildAnchor } from "../anchor";
 import {
-  canonicalOffset,
   getAnnotationRoot,
-  getCanonicalText,
+  getCanonicalSelection,
   paintHighlights,
   scrollToHighlight,
 } from "./highlight-renderer";
@@ -19,15 +18,427 @@ type Highlight = {
   createdAt: number;
 };
 
+type Placement = "above" | "below";
+
+const VIEW_PREFIX = "/view/";
+const FRAGMENT_PREFIX = "#highlight-";
+const MARK_SELECTOR = "mark.llmd-highlight";
+// Clicks on these open/toggle the details popup, so they are not "outside" it.
+const DETAILS_TRIGGER_SELECTOR = `${MARK_SELECTOR}, .highlight-summary-item`;
+const POPUP_MARGIN_PX = 8;
+
 let highlights: Highlight[] = [];
-let popup: HTMLElement | null = null;
-let currentSelection: { start: number; end: number } | null = null;
+let staleIds = new Set<string>();
 
-type OpenPopup = { el: HTMLElement; onOutsideClick: (e: MouseEvent) => void };
-const openNotesPopups = new Map<string, OpenPopup>();
+// "Add highlight" popup and the anchor for the selection it was opened for.
+let createPopup: HTMLElement | null = null;
+let pendingAnchor: Anchor | null = null;
 
-// The relative resource path for the current view.
-const currentResourcePath = (): string => window.location.pathname.replace("/view/", "");
+// Details popup (note + delete) for an existing highlight.
+let detailsPopup: { el: HTMLElement; highlightId: string } | null = null;
+
+// The relative resource path for the current view (decoded, so files with
+// spaces or non-ASCII names match what the server has on disk).
+const currentResourcePath = (): string => {
+  const encoded = window.location.pathname.slice(VIEW_PREFIX.length);
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    return encoded;
+  }
+};
+
+// Read the `error` message from a failed API response, if it has one.
+const readErrorMessage = async (response: Response, fallback: string): Promise<string> => {
+  try {
+    const data = (await response.json()) as { error?: unknown };
+    return typeof data.error === "string" ? data.error : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
+// Place a popup next to `anchor` (viewport coordinates), flipping to the other
+// side when the preferred one has no room, and keeping it inside the viewport.
+const positionPopup = (el: HTMLElement, anchor: DOMRect, preferred: Placement): void => {
+  // Measure at the origin so the width is not squeezed by the viewport edge.
+  el.style.left = "0px";
+  el.style.top = "0px";
+  el.style.display = "block";
+  const width = el.offsetWidth;
+  const height = el.offsetHeight;
+
+  const maxLeft = document.documentElement.clientWidth - width - POPUP_MARGIN_PX;
+  const left = Math.max(POPUP_MARGIN_PX, Math.min(anchor.left, maxLeft));
+
+  const below = anchor.bottom + POPUP_MARGIN_PX;
+  const above = anchor.top - height - POPUP_MARGIN_PX;
+  const fitsBelow = below + height <= window.innerHeight - POPUP_MARGIN_PX;
+  const fitsAbove = above >= POPUP_MARGIN_PX;
+  const useAbove = preferred === "above" ? fitsAbove || !fitsBelow : fitsAbove && !fitsBelow;
+
+  el.style.left = `${left + window.scrollX}px`;
+  el.style.top = `${(useAbove ? above : below) + window.scrollY}px`;
+};
+
+// Build a popup shell: a titled header with a close button.
+const buildPopupShell = (title: string, onClose: () => void): HTMLElement => {
+  const el = document.createElement("div");
+  el.className = "highlight-popup";
+
+  const header = document.createElement("div");
+  header.className = "highlight-popup-header";
+
+  const heading = document.createElement("span");
+  heading.className = "highlight-popup-title";
+  heading.textContent = title;
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "highlight-close-btn";
+  closeBtn.setAttribute("aria-label", "Close");
+  closeBtn.textContent = "×";
+  closeBtn.addEventListener("click", onClose);
+
+  header.append(heading, closeBtn);
+  el.appendChild(header);
+  return el;
+};
+
+// --- Details popup (existing highlight) ------------------------------------
+
+const closeDetailsPopup = (): void => {
+  detailsPopup?.el.remove();
+  detailsPopup = null;
+};
+
+// Delete a highlight via the API, then repaint.
+const deleteHighlight = async (highlight: Highlight, errorEl: HTMLElement): Promise<void> => {
+  try {
+    const response = await fetch(`/api/highlights/${encodeURIComponent(highlight.id)}`, {
+      method: "DELETE",
+    });
+    // 404 means it is already gone (e.g. deleted from another tab).
+    if (!(response.ok || response.status === 404)) {
+      errorEl.textContent = await readErrorMessage(response, "Failed to delete highlight");
+      return;
+    }
+    closeDetailsPopup();
+    await refreshHighlights();
+  } catch (err) {
+    console.error("[highlights] Failed to delete highlight:", err);
+    errorEl.textContent = "Could not reach the llmd server";
+  }
+};
+
+// Build a delete button that asks for a second click before deleting (a
+// highlight's note cannot be recovered).
+const buildDeleteButton = (highlight: Highlight, errorEl: HTMLElement): HTMLButtonElement => {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "highlight-delete-btn";
+  button.textContent = "Delete highlight";
+
+  let isArmed = false;
+  button.addEventListener("click", () => {
+    if (isArmed) {
+      button.disabled = true;
+      deleteHighlight(highlight, errorEl).finally(() => {
+        button.disabled = false;
+      });
+      return;
+    }
+    isArmed = true;
+    button.classList.add("is-armed");
+    button.textContent = "Click again to delete";
+  });
+
+  return button;
+};
+
+// Show the note + delete popup for an existing highlight, next to `anchor`.
+// Activating the same highlight again closes it.
+const toggleDetailsPopup = (highlight: Highlight, anchor: DOMRect): void => {
+  const wasOpenForSame = detailsPopup?.highlightId === highlight.id;
+  closeDetailsPopup();
+  if (wasOpenForSame) {
+    return;
+  }
+
+  const el = buildPopupShell("Highlight", closeDetailsPopup);
+  el.classList.add("highlight-details-popup");
+
+  const note = document.createElement("div");
+  note.className = highlight.notes ? "highlight-note-text" : "highlight-note-text is-empty";
+  note.textContent = highlight.notes || "No note";
+  el.appendChild(note);
+
+  if (staleIds.has(highlight.id)) {
+    const stale = document.createElement("div");
+    stale.className = "highlight-popup-hint";
+    stale.textContent = "Stale: the highlighted text is no longer in this document.";
+    el.appendChild(stale);
+  }
+
+  const error = document.createElement("div");
+  error.className = "highlight-popup-error";
+  error.setAttribute("role", "alert");
+
+  el.append(error, buildDeleteButton(highlight, error));
+  document.body.appendChild(el);
+  detailsPopup = { el, highlightId: highlight.id };
+  positionPopup(el, anchor, "below");
+};
+
+// Click on a painted highlight -> details popup (delegated, so it survives
+// repaints).
+const handleMarkClick = (e: MouseEvent): void => {
+  const mark = (e.target as Element | null)?.closest<HTMLElement>(MARK_SELECTOR);
+  const selection = window.getSelection();
+  // A drag that ends on a highlight is a text selection, not a click.
+  if (!mark || (selection && !selection.isCollapsed)) {
+    return;
+  }
+
+  const highlight = highlights.find((h) => h.id === mark.dataset.highlightId);
+  if (highlight) {
+    toggleDetailsPopup(highlight, mark.getBoundingClientRect());
+  }
+};
+
+// Summary item activated: jump to the highlight, or (for a stale highlight,
+// which has nothing to jump to) open its details so it can be reviewed/deleted.
+const handleSummarySelect = (highlightId: string, item: HTMLElement): void => {
+  if (scrollToHighlight(highlightId)) {
+    return;
+  }
+  const highlight = highlights.find((h) => h.id === highlightId);
+  if (highlight) {
+    toggleDetailsPopup(highlight, item.getBoundingClientRect());
+  }
+};
+
+// --- Fetch + paint -----------------------------------------------------------
+
+// Fetch highlights for the current page, paint them, and render the summary.
+// Returns false when highlights are unavailable (e.g. the tracking service is
+// disabled), in which case no highlight UI should be offered.
+const refreshHighlights = async (): Promise<boolean> => {
+  const root = getAnnotationRoot();
+  if (!root) {
+    return false;
+  }
+
+  const response = await fetch(
+    `/api/highlights/resource?path=${encodeURIComponent(currentResourcePath())}`
+  );
+  if (!response.ok) {
+    return false;
+  }
+
+  const data = (await response.json()) as { highlights?: Highlight[] };
+  highlights = data.highlights ?? [];
+
+  closeDetailsPopup();
+  staleIds = paintHighlights(root, highlights).staleIds;
+  renderHighlightsSummary(
+    highlights.map((h) => ({
+      id: h.id,
+      exact: h.exact,
+      notes: h.notes,
+      createdAt: h.createdAt,
+      isStale: staleIds.has(h.id),
+    })),
+    handleSummarySelect
+  );
+  return true;
+};
+
+// Deep-link support: #highlight-<id> (used by the highlights page).
+const scrollToFragmentHighlight = (behavior: ScrollBehavior): void => {
+  const hash = window.location.hash;
+  if (!hash.startsWith(FRAGMENT_PREFIX)) {
+    return;
+  }
+  const id = decodeURIComponent(hash.slice(FRAGMENT_PREFIX.length));
+  if (id) {
+    scrollToHighlight(id, behavior);
+  }
+};
+
+// --- Create popup (new highlight) ------------------------------------------
+
+const setCreateError = (message: string): void => {
+  const error = createPopup?.querySelector(".highlight-popup-error");
+  if (error) {
+    error.textContent = message;
+  }
+};
+
+const hideCreatePopup = (): void => {
+  if (createPopup) {
+    createPopup.style.display = "none";
+    const input = createPopup.querySelector<HTMLTextAreaElement>(".highlight-notes-input");
+    if (input) {
+      input.value = "";
+    }
+    setCreateError("");
+  }
+  pendingAnchor = null;
+};
+
+// Create a highlight from the pending selection via the API, then repaint.
+const submitHighlight = async (): Promise<void> => {
+  const button = createPopup?.querySelector<HTMLButtonElement>(".highlight-create-btn");
+  if (!(pendingAnchor && button) || button.disabled) {
+    return;
+  }
+
+  const input = createPopup?.querySelector<HTMLTextAreaElement>(".highlight-notes-input");
+  const notes = input?.value.trim() || undefined;
+
+  button.disabled = true;
+  setCreateError("");
+  try {
+    const response = await fetch("/api/highlights", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ resourcePath: currentResourcePath(), ...pendingAnchor, notes }),
+    });
+    if (!response.ok) {
+      setCreateError(await readErrorMessage(response, "Failed to create highlight"));
+      return;
+    }
+
+    window.getSelection()?.removeAllRanges();
+    hideCreatePopup();
+    await refreshHighlights();
+  } catch (err) {
+    console.error("[highlights] Failed to create highlight:", err);
+    setCreateError("Could not reach the llmd server");
+  } finally {
+    button.disabled = false;
+  }
+};
+
+// Build the "Add highlight" popup.
+const buildCreatePopup = (): HTMLElement => {
+  const el = buildPopupShell("Add Highlight", hideCreatePopup);
+
+  const input = document.createElement("textarea");
+  input.className = "highlight-notes-input";
+  input.placeholder = "Add a note (optional)";
+  input.rows = 2;
+
+  const error = document.createElement("div");
+  error.className = "highlight-popup-error";
+  error.setAttribute("role", "alert");
+
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "highlight-create-btn";
+  button.textContent = "Create Highlight";
+  button.addEventListener("click", submitHighlight);
+
+  el.append(input, error, button);
+  return el;
+};
+
+// Where to attach the create popup: just past the end of the selection the
+// user stopped at (below a forward selection, above a backward one), so the
+// popup does not cover the selected text.
+const selectionAnchor = (
+  selection: Selection,
+  range: Range
+): { rect: DOMRect; placement: Placement } => {
+  const isBackward =
+    selection.focusNode === range.startContainer && selection.focusOffset === range.startOffset;
+  const rects = range.getClientRects();
+  const rect = (isBackward ? rects[0] : rects.item(rects.length - 1)) ?? null;
+  return {
+    rect: rect ?? range.getBoundingClientRect(),
+    placement: isBackward ? "above" : "below",
+  };
+};
+
+// Offer to highlight the current text selection (or withdraw the offer when
+// there is no usable selection inside the document).
+const syncCreatePopupToSelection = (): void => {
+  const root = getAnnotationRoot();
+  const selection = window.getSelection();
+  if (!(root && selection) || selection.isCollapsed || selection.rangeCount === 0) {
+    hideCreatePopup();
+    return;
+  }
+
+  const range = selection.getRangeAt(0);
+  const canonical = getCanonicalSelection(root, range);
+  if (!canonical) {
+    hideCreatePopup();
+    return;
+  }
+
+  pendingAnchor = buildAnchor(canonical.text, canonical.start, canonical.end);
+  if (!createPopup) {
+    createPopup = buildCreatePopup();
+    document.body.appendChild(createPopup);
+  }
+  const { rect, placement } = selectionAnchor(selection, range);
+  positionPopup(createPopup, rect, placement);
+};
+
+const isInsidePopup = (target: EventTarget | null): boolean =>
+  target instanceof Element && target.closest(".highlight-popup") !== null;
+
+// The selection is only final after the browser has processed the event (a
+// click inside an existing selection collapses it after mouseup).
+const handleSelectionGesture = (e: Event): void => {
+  if (!isInsidePopup(e.target)) {
+    setTimeout(syncCreatePopupToSelection, 0);
+  }
+};
+
+const handleKeyUp = (e: KeyboardEvent): void => {
+  // Shift+arrows / Shift+click extend a selection from the keyboard.
+  if (e.shiftKey || e.key === "Shift") {
+    handleSelectionGesture(e);
+  }
+};
+
+const handleKeyDown = (e: KeyboardEvent): void => {
+  if (e.key === "Escape") {
+    hideCreatePopup();
+    closeDetailsPopup();
+  }
+};
+
+const handleDocumentClick = (e: MouseEvent): void => {
+  const target = e.target instanceof Element ? e.target : null;
+  const keepsDetailsOpen = isInsidePopup(target) || target?.closest(DETAILS_TRIGGER_SELECTOR);
+  if (!keepsDetailsOpen) {
+    closeDetailsPopup();
+  }
+};
+
+// Fetch + paint, then wire up the interactive UI.
+const start = async (root: HTMLElement): Promise<void> => {
+  const isAvailable = await refreshHighlights();
+  if (!isAvailable) {
+    return;
+  }
+
+  root.addEventListener("click", handleMarkClick);
+  document.addEventListener("click", handleDocumentClick);
+  document.addEventListener("mouseup", handleSelectionGesture);
+  document.addEventListener("keyup", handleKeyUp);
+  document.addEventListener("keydown", handleKeyDown);
+  window.addEventListener("hashchange", () => scrollToFragmentHighlight("smooth"));
+
+  // Highlights are painted now, so a #highlight-<id> link has a target. Jump
+  // instantly: smooth scrolling does not run while a tab is in the background
+  // (e.g. a link opened in a new tab).
+  scrollToFragmentHighlight("auto");
+};
 
 // Initialize highlights on a markdown page.
 export const initHighlights = (): void => {
@@ -36,248 +447,7 @@ export const initHighlights = (): void => {
     return;
   }
 
-  fetchAndRender();
-
-  document.addEventListener("mouseup", handleTextSelection);
-  handleHighlightFragment();
-};
-
-// Fetch highlights for the current page, paint them, and render the summary.
-const fetchAndRender = async (): Promise<void> => {
-  const root = getAnnotationRoot();
-  if (!root) {
-    return;
-  }
-
-  try {
-    const response = await fetch(
-      `/api/highlights/resource?path=${encodeURIComponent(currentResourcePath())}`
-    );
-    if (!response.ok) {
-      return;
-    }
-
-    const data = await response.json();
-    highlights = data.highlights || [];
-
-    const { staleIds } = paintHighlights(root, highlights);
-    attachHighlightHandlers(root);
-    renderHighlightsSummary(
-      highlights.map((h) => ({
-        id: h.id,
-        exact: h.exact,
-        notes: h.notes,
-        createdAt: h.createdAt,
-        isStale: staleIds.has(h.id),
-      }))
-    );
-  } catch (err) {
-    console.error("[highlights] Failed to fetch highlights:", err);
-  }
-};
-
-// Attach note popups to painted highlight marks.
-const attachHighlightHandlers = (root: Element): void => {
-  const marks = root.querySelectorAll("mark.llmd-highlight");
-  for (const mark of Array.from(marks)) {
-    const id = mark.getAttribute("data-highlight-id");
-    const highlight = highlights.find((h) => h.id === id);
-    if (!highlight) {
-      continue;
-    }
-    mark.addEventListener("click", (e) => {
-      e.stopPropagation();
-      showNotesPopup(highlight, e as MouseEvent);
-    });
-  }
-};
-
-// Deep-link support: #highlight-<id>
-const handleHighlightFragment = (): void => {
-  const hash = window.location.hash;
-  if (!hash.startsWith("#highlight-")) {
-    return;
-  }
-  const id = hash.slice("#highlight-".length);
-  if (id) {
-    scrollToHighlight(id, "smooth");
-  }
-};
-
-// Handle a text selection within the annotation root.
-const handleTextSelection = (e: Event): void => {
-  const target = e.target as Node;
-  if (popup?.contains(target)) {
-    return;
-  }
-
-  const root = getAnnotationRoot();
-  const selection = window.getSelection();
-  if (!(root && selection) || selection.isCollapsed) {
-    hidePopup();
-    return;
-  }
-
-  const range = selection.getRangeAt(0);
-  const withinRoot = root.contains(range.startContainer) && root.contains(range.endContainer);
-  if (!(withinRoot && selection.toString().trim())) {
-    hidePopup();
-    return;
-  }
-
-  const start = canonicalOffset(root, range.startContainer, range.startOffset);
-  const end = canonicalOffset(root, range.endContainer, range.endOffset);
-  currentSelection = { start: Math.min(start, end), end: Math.max(start, end) };
-
-  showPopup(e as MouseEvent);
-};
-
-const showPopup = (e: MouseEvent): void => {
-  if (!popup) {
-    popup = createPopup();
-    document.body.appendChild(popup);
-  }
-  popup.style.left = `${e.pageX}px`;
-  popup.style.top = `${e.pageY - 50}px`;
-  popup.style.display = "block";
-};
-
-const hidePopup = (): void => {
-  if (popup) {
-    popup.style.display = "none";
-  }
-  currentSelection = null;
-};
-
-// Build the "Add highlight" popup.
-const createPopup = (): HTMLElement => {
-  const div = document.createElement("div");
-  div.className = "highlight-popup";
-  div.innerHTML = `
-    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-      <span style="font-size: 13px; font-weight: 500; color: var(--fg);">Add Highlight</span>
-      <button class="highlight-close-btn" type="button" style="background: none; border: none; color: var(--fg); cursor: pointer; padding: 0; font-size: 18px; line-height: 1; opacity: 0.7;">&times;</button>
-    </div>
-    <textarea
-      class="highlight-notes-input"
-      placeholder="Add a note (optional)"
-      rows="2"
-      style="width: 100%; padding: 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); font-size: 13px; resize: vertical; margin-bottom: 8px; font-family: inherit;"
-    ></textarea>
-    <button class="highlight-create-btn" type="button">Create Highlight</button>
-  `;
-
-  div.querySelector(".highlight-create-btn")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    createHighlight();
+  start(root).catch((err) => {
+    console.error("[highlights] Failed to initialize highlights:", err);
   });
-  div.querySelector(".highlight-close-btn")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    hidePopup();
-  });
-
-  return div;
-};
-
-// Create a highlight from the current selection via the API.
-const createHighlight = async (): Promise<void> => {
-  const root = getAnnotationRoot();
-  if (!(root && currentSelection)) {
-    return;
-  }
-
-  const canonical = getCanonicalText(root);
-  const anchor = buildAnchor(canonical, currentSelection.start, currentSelection.end);
-  const notesInput = popup?.querySelector(".highlight-notes-input") as HTMLTextAreaElement | null;
-  const notes = notesInput?.value.trim() || undefined;
-
-  try {
-    const response = await fetch("/api/highlights", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ resourcePath: currentResourcePath(), ...anchor, notes }),
-    });
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      console.error("[highlights] Server error:", error.error ?? "Failed to create highlight");
-      return;
-    }
-    window.location.reload();
-  } catch (err) {
-    console.error("[highlights] Failed to create highlight:", err);
-  }
-};
-
-// Close an open notes popup and remove its outside-click listener.
-const closeNotesPopup = (highlightId: string): void => {
-  const entry = openNotesPopups.get(highlightId);
-  if (!entry) {
-    return;
-  }
-  entry.el.remove();
-  document.removeEventListener("click", entry.onOutsideClick);
-  openNotesPopups.delete(highlightId);
-};
-
-// Show the notes popup for an existing highlight.
-const showNotesPopup = (highlight: Highlight, e: MouseEvent): void => {
-  if (openNotesPopups.has(highlight.id)) {
-    closeNotesPopup(highlight.id);
-    return;
-  }
-
-  const notesPopup = document.createElement("div");
-  notesPopup.className = "highlight-notes-popup";
-  notesPopup.style.cssText = `
-    position: absolute;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 12px;
-    max-width: 300px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-    z-index: 10000;
-    font-size: 13px;
-    line-height: 1.5;
-  `;
-
-  const header = document.createElement("div");
-  header.style.cssText =
-    "display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;";
-
-  const title = document.createElement("span");
-  title.textContent = "Highlight Notes";
-  title.style.cssText = "font-weight: 600; color: var(--fg);";
-
-  const closeBtn = document.createElement("button");
-  closeBtn.textContent = "×";
-  closeBtn.style.cssText =
-    "background: none; border: none; color: var(--fg); cursor: pointer; padding: 0; font-size: 18px; line-height: 1; opacity: 0.7;";
-  closeBtn.addEventListener("click", (clickEvent) => {
-    clickEvent.stopPropagation();
-    closeNotesPopup(highlight.id);
-  });
-
-  header.appendChild(title);
-  header.appendChild(closeBtn);
-
-  const content = document.createElement("div");
-  content.style.cssText = "color: var(--fg); white-space: pre-wrap; word-wrap: break-word;";
-  content.textContent = highlight.notes || "(No notes)";
-
-  notesPopup.appendChild(header);
-  notesPopup.appendChild(content);
-  notesPopup.addEventListener("click", (clickEvent) => clickEvent.stopPropagation());
-
-  notesPopup.style.left = `${e.pageX}px`;
-  notesPopup.style.top = `${e.pageY + 10}px`;
-  document.body.appendChild(notesPopup);
-
-  const onOutsideClick = (clickEvent: MouseEvent): void => {
-    if (!notesPopup.contains(clickEvent.target as Node)) {
-      closeNotesPopup(highlight.id);
-    }
-  };
-  openNotesPopups.set(highlight.id, { el: notesPopup, onOutsideClick });
-  setTimeout(() => document.addEventListener("click", onOutsideClick), 0);
 };

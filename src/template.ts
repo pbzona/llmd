@@ -1033,10 +1033,9 @@ const getStyles = (themeName: string): string => {
       background: color-mix(in srgb, var(--highlight-bg) 35%, transparent);
     }
     
-    .llmd-highlight-stale {
-      background: color-mix(in srgb, var(--highlight-stale-bg) 20%, transparent);
-      border-bottom: 2px solid color-mix(in srgb, var(--highlight-stale-bg) 60%, ${p.contrast});
-      border-style: dashed;
+    /* Overlapping highlights nest; darken the overlap so both stay visible */
+    .llmd-highlight .llmd-highlight {
+      background: color-mix(in srgb, var(--highlight-bg) 75%, ${p.contrast});
     }
     
     .highlight-popup {
@@ -1048,7 +1047,97 @@ const getStyles = (themeName: string): string => {
       box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
       padding: 12px;
       display: none;
-      min-width: 300px;
+      width: 300px;
+      max-width: calc(100vw - 16px);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    
+    .highlight-popup-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 8px;
+    }
+    
+    .highlight-popup-title {
+      font-weight: 600;
+    }
+    
+    .highlight-close-btn {
+      background: none;
+      border: none;
+      color: var(--fg);
+      cursor: pointer;
+      padding: 0 2px;
+      font-size: 18px;
+      line-height: 1;
+      opacity: 0.7;
+    }
+    
+    .highlight-close-btn:hover {
+      opacity: 1;
+    }
+    
+    .highlight-notes-input {
+      display: block;
+      width: 100%;
+      padding: 8px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: inherit;
+      font-size: 13px;
+      resize: vertical;
+      margin-bottom: 8px;
+    }
+    
+    .highlight-note-text {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      max-height: 200px;
+      overflow-y: auto;
+      margin-bottom: 8px;
+    }
+    
+    .highlight-note-text.is-empty,
+    .highlight-popup-hint {
+      color: ${p.muted};
+    }
+    
+    .highlight-popup-hint {
+      margin-bottom: 8px;
+      padding-left: 8px;
+      border-left: 3px solid var(--highlight-stale-bg);
+    }
+    
+    .highlight-popup-error {
+      color: #f44336;
+    }
+    
+    .highlight-popup-error:not(:empty) {
+      margin-bottom: 8px;
+    }
+    
+    .highlight-delete-btn {
+      background: transparent;
+      color: var(--fg);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      opacity: 0.8;
+      transition: opacity 0.2s, border-color 0.2s, color 0.2s;
+    }
+    
+    .highlight-delete-btn:hover,
+    .highlight-delete-btn.is-armed {
+      opacity: 1;
+      color: #f44336;
+      border-color: #f44336;
     }
     
     .highlight-create-btn {
@@ -1070,6 +1159,11 @@ const getStyles = (themeName: string): string => {
     
     .highlight-create-btn:active {
       transform: translateY(1px);
+    }
+    
+    .highlight-create-btn:disabled {
+      opacity: 0.6;
+      cursor: default;
     }
     
     /* Highlight flash animation for scroll-to */

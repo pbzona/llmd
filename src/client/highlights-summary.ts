@@ -1,6 +1,6 @@
 // Client-side highlights summary rendered on markdown pages.
 
-import { getAnnotationRoot, scrollToHighlight } from "./highlight-renderer";
+import { getAnnotationRoot } from "./highlight-renderer";
 
 export type SummaryHighlight = {
   id: string;
@@ -9,6 +9,9 @@ export type SummaryHighlight = {
   createdAt: number;
   isStale: boolean;
 };
+
+// Called when a summary item is activated, with the item's element.
+export type SummarySelectHandler = (highlightId: string, item: HTMLElement) => void;
 
 const formatDate = (timestamp: number): string => {
   const date = new Date(timestamp);
@@ -24,19 +27,19 @@ const truncateText = (text: string, maxLength: number): string =>
   text.length > maxLength ? `${text.slice(0, maxLength)}...` : text;
 
 // Build one summary list item using textContent (no HTML injection).
-const buildSummaryItem = (h: SummaryHighlight): HTMLLIElement => {
+const buildSummaryItem = (h: SummaryHighlight, onSelect: SummarySelectHandler): HTMLLIElement => {
   const li = document.createElement("li");
   li.className = "highlight-summary-item";
   li.dataset.highlightId = h.id;
-  li.style.cssText =
-    "margin: 8px 0; padding: 8px; background: var(--bg); border-radius: 4px; border-left: 3px solid var(--accent); cursor: pointer; transition: background 0.2s;";
+  const accent = h.isStale ? "var(--highlight-stale-bg)" : "var(--accent)";
+  li.style.cssText = `margin: 8px 0; padding: 8px; background: var(--bg); border-radius: 4px; border-left: 3px solid ${accent}; cursor: pointer; transition: background 0.2s;`;
   li.addEventListener("mouseover", () => {
     li.style.background = "var(--hover)";
   });
   li.addEventListener("mouseout", () => {
     li.style.background = "var(--bg)";
   });
-  li.addEventListener("click", () => scrollToHighlight(h.id));
+  li.addEventListener("click", () => onSelect(h.id, li));
 
   const preview = document.createElement("div");
   if (h.isStale) {
@@ -55,14 +58,19 @@ const buildSummaryItem = (h: SummaryHighlight): HTMLLIElement => {
 
   const meta = document.createElement("div");
   meta.style.cssText = "opacity: 0.5; font-size: 12px; margin-top: 4px;";
-  meta.textContent = h.isStale ? `${formatDate(h.createdAt)} (stale)` : formatDate(h.createdAt);
+  meta.textContent = h.isStale
+    ? `${formatDate(h.createdAt)} (stale: text no longer in this document)`
+    : formatDate(h.createdAt);
   li.appendChild(meta);
 
   return li;
 };
 
 // Render (or re-render) the highlights summary box above the document body.
-export const renderHighlightsSummary = (highlights: SummaryHighlight[]): void => {
+export const renderHighlightsSummary = (
+  highlights: SummaryHighlight[],
+  onSelect: SummarySelectHandler
+): void => {
   const root = getAnnotationRoot();
   if (!root) {
     return;
@@ -91,7 +99,7 @@ export const renderHighlightsSummary = (highlights: SummaryHighlight[]): void =>
   const list = document.createElement("ul");
   list.style.cssText = "list-style: none; padding: 0; margin: 0; font-size: 14px;";
   for (const h of highlights) {
-    list.appendChild(buildSummaryItem(h));
+    list.appendChild(buildSummaryItem(h, onSelect));
   }
   box.appendChild(list);
 
