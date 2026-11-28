@@ -43,11 +43,11 @@ you get when you click there.
 **On the page**
 
 - Highlights are painted in the rendered document after it loads.
-- Click a highlight to view its note or delete it (**Delete highlight**, then
-  click again to confirm).
+- Click a highlight to open its popup: edit the note and **Save note** (saving
+  an empty note removes it), or **Delete highlight** (click again to confirm).
 - A summary box above the document lists every highlight in the file; click one
   to scroll to it. Stale highlights are listed too, struck through; clicking
-  one opens its note so it can be reviewed and deleted.
+  one opens the same popup so its note can be edited or the highlight deleted.
 
 **On the highlights page** (sidebar → Admin → Highlights)
 
@@ -107,10 +107,11 @@ A `schema_version` table tracks migrations.
   the page renders. The server sends clean HTML and stores/serves anchors only.
 - The server runs the same resolver when rendering the highlights page, to
   compute the stale indicator. It has no DOM, so it resolves against an
-  approximation of the rendered text (markup stripped, entities decoded). The
-  two agree except for unusual raw HTML, e.g. a rare named entity such as
-  `&eacute;` inside the highlighted text, which the highlights page may report
-  as stale while the document still paints it.
+  approximation of the rendered text (markup stripped; numeric, Latin-1 and
+  common typographic entities decoded). The two agree except for unusual raw
+  HTML, e.g. a named entity outside that set such as `&alpha;` inside the
+  highlighted text, which the highlights page may report as stale while the
+  document still paints it.
 
 ## API
 
@@ -150,6 +151,17 @@ Returns the highlights for a file:
 
 Returns the highlights for every file under a directory.
 
+### `PATCH /api/highlights/:id`
+
+Replaces a highlight's note. The anchor itself cannot be changed.
+
+```json
+{ "notes": "the new note" }
+```
+
+`notes` is required; `null` or a blank string removes the note. Responds `204`
+on success, `400` for an invalid body, `404` if the highlight does not exist.
+
 ### `DELETE /api/highlights/:id`
 
 Deletes a highlight (`204` on success, `404` if it does not exist).
@@ -182,6 +194,4 @@ Archive location: `~/.cache/llmd/file-backups/`.
 - If the quoted text is removed or reworded, the highlight becomes stale (it is
   not re-anchored to different text). If the same text still appears elsewhere
   in the file, the highlight follows it there.
-- A note cannot be edited after the highlight is created; delete the highlight
-  and create it again.
 - No highlight categories or colors yet.

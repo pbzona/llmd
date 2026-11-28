@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Creating a highlight no longer fails with "Resource not found" for files
   added after startup or before the startup scan finishes
 - The highlights page no longer reports a highlight as stale because of
-  hand-written entities such as `&mdash;` / `&nbsp;` in the source
+  hand-written entities such as `&mdash;`, `&nbsp;` or `&eacute;` in the source
 - `llmd export` keeps every line of a multi-line highlight inside its blockquote
 - Tests no longer write file backups into the real `~/.cache/llmd` archive
 
@@ -43,9 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Edit or remove a highlight's note from its popup in the document
+  (`PATCH /api/highlights/:id`)
 - Delete a highlight from its popup in the document (two-click confirm)
-- Stale highlights in the summary box open their note, so they can be reviewed
-  and deleted without leaving the document
+- Stale highlights in the summary box open the same popup, so they can be
+  edited and deleted without leaving the document
 
 ## [0.7.1] - 2026-07-21
 

@@ -24,7 +24,7 @@ and ambiguous re-anchoring).
   `{ start, end }` range or `null`. Used by both the server and the client
   bundle so resolution is identical in both.
 - `src/highlights.ts` — SQLite storage and the schema migration.
-- `src/routes/highlights.ts` — HTTP API (create / read / delete).
+- `src/routes/highlights.ts` — HTTP API (create / read / update note / delete).
 - `src/client/highlight-renderer.ts` — canonical-text extraction from the
   `.markdown-body` DOM, selection → canonical offsets, and painting (splitting
   text nodes and wrapping the matched ranges in `<mark>`).
@@ -138,7 +138,9 @@ rewrite).
   highlights. Keying resources by relative path + content hash is a possible
   future improvement.
 - Highlights are single-file; there are no categories or colors yet.
-- Notes are immutable (there is no update endpoint).
+- Only a highlight's note can be updated; changing what is highlighted means
+  deleting it and creating a new one.
 - The server-side text approximation decodes numeric entities and a table of
-  common named ones; an unlisted named entity inside a highlight makes the
-  highlights page report it stale even though the client paints it.
+  named ones (all of Latin-1 plus common typographic punctuation and arrows);
+  a named entity outside that table inside a highlight makes the highlights
+  page report it stale even though the client paints it.
