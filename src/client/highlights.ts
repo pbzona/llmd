@@ -34,7 +34,7 @@ let staleIds = new Set<string>();
 let createPopup: HTMLElement | null = null;
 let pendingAnchor: Anchor | null = null;
 
-// Details popup (note + delete) for an existing highlight.
+// Details popup (edit note + delete) for an existing highlight.
 let detailsPopup: { el: HTMLElement; highlightId: string } | null = null;
 
 // The relative resource path for the current view (decoded, so files with
@@ -131,6 +131,63 @@ const deleteHighlight = async (highlight: Highlight, errorEl: HTMLElement): Prom
   }
 };
 
+// Save an edited note via the API, then repaint. A blank note clears it.
+const saveNote = async (
+  highlight: Highlight,
+  note: string,
+  errorEl: HTMLElement
+): Promise<void> => {
+  try {
+    const response = await fetch(`/api/highlights/${encodeURIComponent(highlight.id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ notes: note || null }),
+    });
+    if (!response.ok) {
+      errorEl.textContent = await readErrorMessage(response, "Failed to save note");
+      return;
+    }
+    closeDetailsPopup();
+    await refreshHighlights();
+  } catch (err) {
+    console.error("[highlights] Failed to save note:", err);
+    errorEl.textContent = "Could not reach the llmd server";
+  }
+};
+
+// Build the note editor: a textarea holding the current note, and a save
+// button that is enabled only while the note differs from what is stored.
+const buildNoteEditor = (
+  highlight: Highlight,
+  errorEl: HTMLElement
+): { input: HTMLTextAreaElement; saveButton: HTMLButtonElement } => {
+  const savedNote = highlight.notes ?? "";
+
+  const input = document.createElement("textarea");
+  input.className = "highlight-notes-input";
+  input.placeholder = "Add a note (optional)";
+  input.rows = 2;
+  input.value = savedNote;
+
+  const saveButton = document.createElement("button");
+  saveButton.type = "button";
+  saveButton.className = "highlight-save-btn";
+  saveButton.textContent = "Save note";
+  saveButton.disabled = true;
+
+  input.addEventListener("input", () => {
+    saveButton.disabled = input.value.trim() === savedNote;
+  });
+  saveButton.addEventListener("click", () => {
+    saveButton.disabled = true;
+    saveNote(highlight, input.value.trim(), errorEl).finally(() => {
+      saveButton.disabled = input.value.trim() === savedNote;
+    });
+  });
+
+  return { input, saveButton };
+};
+
 // Build a delete button that asks for a second click before deleting (a
 // highlight's note cannot be recovered).
 const buildDeleteButton = (highlight: Highlight, errorEl: HTMLElement): HTMLButtonElement => {
@@ -156,7 +213,7 @@ const buildDeleteButton = (highlight: Highlight, errorEl: HTMLElement): HTMLButt
   return button;
 };
 
-// Show the note + delete popup for an existing highlight, next to `anchor`.
+// Show the edit-note + delete popup for an existing highlight, next to `anchor`.
 // Activating the same highlight again closes it.
 const toggleDetailsPopup = (highlight: Highlight, anchor: DOMRect): void => {
   const wasOpenForSame = detailsPopup?.highlightId === highlight.id;
@@ -167,11 +224,6 @@ const toggleDetailsPopup = (highlight: Highlight, anchor: DOMRect): void => {
 
   const el = buildPopupShell("Highlight", closeDetailsPopup);
   el.classList.add("highlight-details-popup");
-
-  const note = document.createElement("div");
-  note.className = highlight.notes ? "highlight-note-text" : "highlight-note-text is-empty";
-  note.textContent = highlight.notes || "No note";
-  el.appendChild(note);
 
   if (staleIds.has(highlight.id)) {
     const stale = document.createElement("div");
@@ -184,7 +236,12 @@ const toggleDetailsPopup = (highlight: Highlight, anchor: DOMRect): void => {
   error.className = "highlight-popup-error";
   error.setAttribute("role", "alert");
 
-  el.append(error, buildDeleteButton(highlight, error));
+  const { input, saveButton } = buildNoteEditor(highlight, error);
+  const actions = document.createElement("div");
+  actions.className = "highlight-popup-actions";
+  actions.append(saveButton, buildDeleteButton(highlight, error));
+
+  el.append(input, error, actions);
   document.body.appendChild(el);
   detailsPopup = { el, highlightId: highlight.id };
   positionPopup(el, anchor, "below");
@@ -207,7 +264,7 @@ const handleMarkClick = (e: MouseEvent): void => {
 };
 
 // Summary item activated: jump to the highlight, or (for a stale highlight,
-// which has nothing to jump to) open its details so it can be reviewed/deleted.
+// which has nothing to jump to) open its details so it can be edited/deleted.
 const handleSummarySelect = (highlightId: string, item: HTMLElement): void => {
   if (scrollToHighlight(highlightId)) {
     return;

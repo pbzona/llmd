@@ -1093,20 +1093,8 @@ const getStyles = (themeName: string): string => {
       margin-bottom: 8px;
     }
     
-    .highlight-note-text {
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-      max-height: 200px;
-      overflow-y: auto;
-      margin-bottom: 8px;
-    }
-    
-    .highlight-note-text.is-empty,
     .highlight-popup-hint {
       color: ${p.muted};
-    }
-    
-    .highlight-popup-hint {
       margin-bottom: 8px;
       padding-left: 8px;
       border-left: 3px solid var(--highlight-stale-bg);
@@ -1140,7 +1128,14 @@ const getStyles = (themeName: string): string => {
       border-color: #f44336;
     }
     
-    .highlight-create-btn {
+    .highlight-popup-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    
+    .highlight-create-btn,
+    .highlight-save-btn {
       background: var(--accent);
       color: white;
       border: none;
@@ -1153,15 +1148,18 @@ const getStyles = (themeName: string): string => {
       transition: opacity 0.2s;
     }
     
-    .highlight-create-btn:hover {
+    .highlight-create-btn:hover,
+    .highlight-save-btn:hover {
       opacity: 0.9;
     }
     
-    .highlight-create-btn:active {
+    .highlight-create-btn:active,
+    .highlight-save-btn:active {
       transform: translateY(1px);
     }
     
-    .highlight-create-btn:disabled {
+    .highlight-create-btn:disabled,
+    .highlight-save-btn:disabled {
       opacity: 0.6;
       cursor: default;
     }
