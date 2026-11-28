@@ -15,6 +15,7 @@ let baseUrl: string;
 let docsDir: string;
 let dataDir: string;
 const previousXdg = process.env.XDG_DATA_HOME;
+const previousCache = process.env.XDG_CACHE_HOME;
 const previousEvents = process.env.LLMD_ENABLE_EVENTS;
 
 beforeAll(async () => {
@@ -23,8 +24,10 @@ beforeAll(async () => {
   dataDir = join(root, "data");
   mkdirSync(docsDir, { recursive: true });
 
-  // Isolate the analytics/highlights DB from the real user database.
+  // Isolate the analytics/highlights DB and the file-backup archive from the
+  // real user data.
   process.env.XDG_DATA_HOME = dataDir;
+  process.env.XDG_CACHE_HOME = join(root, "cache");
   process.env.LLMD_ENABLE_EVENTS = "true";
 
   writeFileSync(join(docsDir, "readme.md"), "# Hello\n\nThe quick brown fox.\n");
@@ -51,12 +54,17 @@ afterAll(async () => {
   } else {
     process.env.XDG_DATA_HOME = previousXdg;
   }
+  if (previousCache === undefined) {
+    Reflect.deleteProperty(process.env, "XDG_CACHE_HOME");
+  } else {
+    process.env.XDG_CACHE_HOME = previousCache;
+  }
   if (previousEvents === undefined) {
     Reflect.deleteProperty(process.env, "LLMD_ENABLE_EVENTS");
   } else {
     process.env.LLMD_ENABLE_EVENTS = previousEvents;
   }
-  rmSync(dataDir, { recursive: true, force: true });
+  rmSync(join(docsDir, ".."), { recursive: true, force: true });
 });
 
 describe("Server routing", () => {
@@ -142,6 +150,59 @@ describe("Highlights API", () => {
     );
     const remaining = (await after.json()) as { highlights: unknown[] };
     expect(remaining.highlights).toHaveLength(0);
+  });
+
+  const createHighlight = (body: unknown): Promise<Response> =>
+    fetch(`${baseUrl}/api/highlights`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  test("highlights a file whose name needs percent-encoding", async () => {
+    const create = await createHighlight({ resourcePath: "my file.md", exact: "content" });
+    expect(create.status).toBe(201);
+
+    const list = await fetch(
+      `${baseUrl}/api/highlights/resource?path=${encodeURIComponent("my file.md")}`
+    );
+    const listed = (await list.json()) as { highlights: Array<{ exact: string }> };
+    expect(listed.highlights.map((h) => h.exact)).toEqual(["content"]);
+  });
+
+  test("highlights a file added after the server started", async () => {
+    writeFileSync(join(docsDir, "late.md"), "# Late\n\nAdded later.\n");
+
+    const create = await createHighlight({ resourcePath: "late.md", exact: "Added later." });
+    expect(create.status).toBe(201);
+  });
+
+  test("rejects invalid create requests with a descriptive error", async () => {
+    const blank = await createHighlight({ resourcePath: "readme.md", exact: "  " });
+    expect(blank.status).toBe(400);
+    expect(((await blank.json()) as { error: string }).error).toContain("exact");
+
+    const missingFile = await createHighlight({ resourcePath: "missing.md", exact: "x" });
+    expect(missingFile.status).toBe(404);
+
+    const outside = await createHighlight({ resourcePath: "../outside.md", exact: "x" });
+    expect(outside.status).toBe(403);
+  });
+
+  test("highlights page deep-links to each highlight and flags stale ones", async () => {
+    const found = await createHighlight({ resourcePath: "readme.md", exact: "quick brown" });
+    const gone = await createHighlight({ resourcePath: "readme.md", exact: "slow green turtle" });
+    const { id: foundId } = (await found.json()) as { id: string };
+    const { id: goneId } = (await gone.json()) as { id: string };
+
+    const page = await (await fetch(`${baseUrl}/highlights`)).text();
+    expect(page).toContain(`href="/view/readme.md#highlight-${foundId}"`);
+    expect(page).not.toContain(`#highlight-${goneId}`);
+    expect(page).toContain("highlight-card-stale");
+
+    for (const id of [foundId, goneId]) {
+      await fetch(`${baseUrl}/api/highlights/${id}`, { method: "DELETE" });
+    }
   });
 });
 
