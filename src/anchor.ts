@@ -60,37 +60,101 @@ const allIndicesOf = (haystack: string, needle: string): number[] => {
   return indices;
 };
 
+const WHITESPACE_CHAR_REGEX = /\s/;
+const WHITESPACE_RUN_REGEX = /\s+/g;
+
+// Text with every whitespace run collapsed to one space, plus the index in the
+// original text that each collapsed character came from.
+type CollapsedText = {
+  text: string;
+  offsets: number[];
+};
+
+// Pure function: collapse every whitespace run in `value` to a single space.
+const collapseWhitespace = (value: string): string => value.replace(WHITESPACE_RUN_REGEX, " ");
+
+// Pure function: collapse whitespace while tracking original offsets.
+const collapseWithOffsets = (source: string): CollapsedText => {
+  const chars: string[] = [];
+  const offsets: number[] = [];
+  let inWhitespace = false;
+
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source[index] as string;
+    const isWhitespace = WHITESPACE_CHAR_REGEX.test(char);
+    if (!(isWhitespace && inWhitespace)) {
+      chars.push(isWhitespace ? " " : char);
+      offsets.push(index);
+    }
+    inWhitespace = isWhitespace;
+  }
+
+  return { text: chars.join(""), offsets };
+};
+
+// Single-entry cache: a page resolves many anchors against the same text.
+let lastCollapsed: { source: string; collapsed: CollapsedText } | null = null;
+
+// Pure function (memoized): collapsed form of `source`.
+const getCollapsedText = (source: string): CollapsedText => {
+  if (lastCollapsed?.source !== source) {
+    lastCollapsed = { source, collapsed: collapseWithOffsets(source) };
+  }
+  return lastCollapsed.collapsed;
+};
+
 // Pure function: resolve an anchor against `text`, returning the best-matching
-// range or null when the quoted text no longer exists (i.e. the highlight is
-// stale). Repeated occurrences are disambiguated by surrounding context.
+// range (in offsets of `text`) or null when the quoted text no longer exists
+// (i.e. the highlight is stale). Repeated occurrences are disambiguated by
+// surrounding context.
+//
+// Matching ignores whitespace differences (runs of spaces / newlines compare
+// equal to a single space), so re-wrapping a paragraph does not orphan a
+// highlight, and the server's approximation of the rendered text agrees with
+// the browser's.
 export const resolveAnchor = (text: string, anchor: Anchor): ResolvedRange | null => {
-  const { exact, prefix, suffix } = anchor;
+  const exact = collapseWhitespace(anchor.exact).trim();
   if (!exact) {
     return null;
   }
 
-  const positions = allIndicesOf(text, exact);
+  const collapsed = getCollapsedText(text);
+  const positions = allIndicesOf(collapsed.text, exact);
   if (positions.length === 0) {
     return null;
   }
+
+  // Map a match in the collapsed text back to offsets in the original text.
+  // `exact` is trimmed, so its first and last characters are not whitespace
+  // and each maps to exactly one original character.
+  const toRange = (position: number): ResolvedRange => ({
+    start: collapsed.offsets[position] as number,
+    end: (collapsed.offsets[position + exact.length - 1] as number) + 1,
+  });
+
   if (positions.length === 1) {
-    const start = positions[0] as number;
-    return { start, end: start + exact.length };
+    return toRange(positions[0] as number);
   }
 
   // Multiple matches: pick the one whose surrounding text best matches the
-  // stored prefix/suffix context.
-  let bestStart = positions[0] as number;
+  // stored prefix/suffix context. Whitespace at the junction with the quote is
+  // ignored on both sides (hence the one extra character sliced, then trimmed).
+  const prefix = collapseWhitespace(anchor.prefix).trimEnd();
+  const suffix = collapseWhitespace(anchor.suffix).trimStart();
+  let bestPosition = positions[0] as number;
   let bestScore = -1;
-  for (const pos of positions) {
-    const before = text.slice(Math.max(0, pos - prefix.length), pos);
-    const after = text.slice(pos + exact.length, pos + exact.length + suffix.length);
+  for (const position of positions) {
+    const matchEnd = position + exact.length;
+    const before = collapsed.text
+      .slice(Math.max(0, position - prefix.length - 1), position)
+      .trimEnd();
+    const after = collapsed.text.slice(matchEnd, matchEnd + suffix.length + 1).trimStart();
     const score = commonSuffixLength(before, prefix) + commonPrefixLength(after, suffix);
     if (score > bestScore) {
       bestScore = score;
-      bestStart = pos;
+      bestPosition = position;
     }
   }
 
-  return { start: bestStart, end: bestStart + exact.length };
+  return toRange(bestPosition);
 };

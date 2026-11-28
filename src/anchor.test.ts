@@ -80,3 +80,49 @@ describe("resolveAnchor", () => {
     expect(text.slice(resolved!.start, resolved!.end)).toBe("🎉");
   });
 });
+
+describe("resolveAnchor whitespace tolerance", () => {
+  const anchor = (exact: string, prefix = "", suffix = ""): Anchor => ({ exact, prefix, suffix });
+
+  test("survives a paragraph being re-wrapped", () => {
+    const original = "The quick brown fox\njumps over the lazy dog";
+    const start = original.indexOf("brown fox");
+    const a = buildAnchor(original, start, start + "brown fox\njumps".length);
+
+    const rewrapped = "The quick brown\nfox jumps over\nthe lazy dog";
+    const resolved = resolveAnchor(rewrapped, a);
+    expect(resolved).not.toBeNull();
+    expect(rewrapped.slice(resolved!.start, resolved!.end)).toBe("brown\nfox jumps");
+  });
+
+  test("returns offsets into the original (uncollapsed) text", () => {
+    const text = "one    two\n\n\nthree   four";
+    const resolved = resolveAnchor(text, anchor("two three"));
+    expect(resolved).not.toBeNull();
+    expect(text.slice(resolved!.start, resolved!.end)).toBe("two\n\n\nthree");
+  });
+
+  test("ignores leading/trailing whitespace in the stored quote", () => {
+    const text = "alpha beta gamma";
+    const resolved = resolveAnchor(text, anchor("\n  beta \n"));
+    expect(resolved).toEqual({ start: 6, end: 10 });
+  });
+
+  test("treats a whitespace-only quote as unresolvable", () => {
+    expect(resolveAnchor("a  b", anchor("  \n "))).toBeNull();
+  });
+
+  test("still disambiguates duplicates when context whitespace differs", () => {
+    const original = "first:\n  item\nsecond:\n  item\n";
+    const secondStart = original.lastIndexOf("item");
+    const a = buildAnchor(original, secondStart, secondStart + 4);
+
+    const reflowed = "first: item second: item";
+    const resolved = resolveAnchor(reflowed, a);
+    expect(resolved?.start).toBe(reflowed.lastIndexOf("item"));
+  });
+
+  test("does not match across non-whitespace differences", () => {
+    expect(resolveAnchor("brown-fox", anchor("brown fox"))).toBeNull();
+  });
+});
