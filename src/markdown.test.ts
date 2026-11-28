@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   addHeadingIds,
   extractHeadings,
+  extractPlainText,
   generateTOC,
   processMarkdown,
   renderMarkdown,
@@ -226,5 +227,43 @@ describe("processMarkdown", () => {
     const { html } = await processMarkdown(markdown, "github-light");
 
     expect(html).toContain("/view/file.md");
+  });
+});
+
+describe("extractPlainText", () => {
+  test("strips markup and keeps the words", () => {
+    const text = extractPlainText("# Title\n\nSome **bold** and `code`.\n\n- one\n- two\n");
+    expect(text).toContain("Title");
+    expect(text).toContain("Some bold and code.");
+    expect(text).not.toContain("<");
+    expect(text).not.toContain("*");
+  });
+
+  test("decodes entities the way a browser would", () => {
+    const text = extractPlainText(
+      "Caf&eacute; &mdash; a &lt;b&gt; &copy; &#169; &#xA9; x&amp;lt;y"
+    );
+    // Known named, numeric and hex entities are decoded.
+    expect(text).toContain("\u2014 a <b> \u00a9 \u00a9 \u00a9");
+    // An escaped entity decodes exactly one level.
+    expect(text).toContain("x&lt;y");
+    // Unknown entities are left as written rather than dropped.
+    expect(text).toContain("Caf&eacute;");
+  });
+
+  test("drops script, style and comment content", () => {
+    const text = extractPlainText(
+      "before\n\n<style>.x { color: red; }</style>\n\n<script>alert(1)</script>\n\n<!-- hidden -->\n\nafter"
+    );
+    expect(text).toContain("before");
+    expect(text).toContain("after");
+    expect(text).not.toContain("color");
+    expect(text).not.toContain("alert");
+    expect(text).not.toContain("hidden");
+  });
+
+  test("keeps code block text", () => {
+    const text = extractPlainText('```js\nreturn "a" < 1;\n```\n');
+    expect(text).toContain('return "a" < 1;');
   });
 });

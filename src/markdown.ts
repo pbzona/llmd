@@ -92,25 +92,80 @@ export const renderMarkdown = (markdown: string): string => {
   return html;
 };
 
-// Pure function: decode the HTML entities marked emits (named + numeric).
-const decodeHtmlEntities = (html: string): string =>
-  html
-    .replace(/&#(\d+);/g, (_m, dec) => String.fromCodePoint(Number.parseInt(dec, 10)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&amp;/g, "&");
+// Named entities decoded when extracting plain text. marked only emits the
+// first five itself; the rest are common ones authors write by hand in
+// markdown, which a browser decodes when rendering.
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: "\u00a0",
+  copy: "\u00a9",
+  reg: "\u00ae",
+  trade: "\u2122",
+  deg: "\u00b0",
+  middot: "\u00b7",
+  bull: "\u2022",
+  hellip: "\u2026",
+  ndash: "\u2013",
+  mdash: "\u2014",
+  lsquo: "\u2018",
+  rsquo: "\u2019",
+  ldquo: "\u201c",
+  rdquo: "\u201d",
+  laquo: "\u00ab",
+  raquo: "\u00bb",
+  times: "\u00d7",
+  larr: "\u2190",
+  uarr: "\u2191",
+  rarr: "\u2192",
+  darr: "\u2193",
+  harr: "\u2194",
+};
 
+const HTML_ENTITY_REGEX = /&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]*);/gi;
+const HEX_RADIX = 16;
+const DECIMAL_RADIX = 10;
+
+// Pure function: decode one entity body (without `&` / `;`), or null when it
+// is not a recognized entity.
+const decodeEntity = (body: string): string | null => {
+  if (!body.startsWith("#")) {
+    return NAMED_ENTITIES[body] ?? null;
+  }
+  const isHex = body[1]?.toLowerCase() === "x";
+  const codePoint = isHex
+    ? Number.parseInt(body.slice(2), HEX_RADIX)
+    : Number.parseInt(body.slice(1), DECIMAL_RADIX);
+  try {
+    return String.fromCodePoint(codePoint);
+  } catch {
+    return null; // Out-of-range code point
+  }
+};
+
+// Pure function: decode HTML entities (numeric + common named) in one pass, so
+// an escaped entity such as `&amp;lt;` decodes to `&lt;` rather than `<`.
+// Unrecognized entities are left as written.
+const decodeHtmlEntities = (html: string): string =>
+  html.replace(HTML_ENTITY_REGEX, (match, body: string) => decodeEntity(body) ?? match);
+
+// Non-text content a browser never exposes as selectable document text.
+const NON_TEXT_BLOCK_REGEX = /<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>|<!--[\s\S]*?-->/gi;
 const HTML_TAG_STRIP_REGEX = /<[^>]+>/g;
 
 // Pure function: extract the rendered plain text of a markdown document.
 // This approximates the text content of the rendered `.markdown-body` element
-// and is the coordinate space that highlight anchors resolve against.
+// and is the coordinate space that highlight anchors resolve against. It is
+// used server-side (where there is no DOM) to flag stale highlights; anchor
+// resolution ignores whitespace differences, so only the words need to agree.
 export const extractPlainText = (markdown: string): string => {
   const html = renderMarkdown(markdown);
-  return decodeHtmlEntities(html.replace(HTML_TAG_STRIP_REGEX, ""));
+  return decodeHtmlEntities(
+    html.replace(NON_TEXT_BLOCK_REGEX, "").replace(HTML_TAG_STRIP_REGEX, "")
+  );
 };
 
 // Pure function: convert inline backtick code to <code> tags
