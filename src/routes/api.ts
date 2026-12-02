@@ -2,7 +2,7 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isLocalRequest, parseJsonBody, resolveSafePath, sendJson, sendText } from "../http-utils";
-import type { Config, DatabaseHandle, EventService } from "../types";
+import type { Config, DatabaseHandle, EventService, EventType, ResourceType } from "../types";
 import {
   handleCreateHighlight,
   handleDeleteHighlight,
@@ -13,6 +13,8 @@ import {
 
 // Prefix for highlight-scoped routes (used for ID extraction).
 const HIGHLIGHTS_PREFIX = "/api/highlights/";
+const MAX_TIMESERIES_DAYS = 365;
+const DIGITS_REGEX = /^\d+$/;
 
 // Context for route handlers (also the public entry-point argument)
 export type RouteContext = {
@@ -22,6 +24,22 @@ export type RouteContext = {
   url: URL;
   config: Config;
   eventService: EventService | null;
+};
+
+// Pure helper: validate incoming event payload
+const parseEventBody = (
+  body: unknown
+): { type: EventType; path: string; resourceType: ResourceType } | null => {
+  if (typeof body !== "object" || body === null) {
+    return null;
+  }
+  const { type, path, resourceType } = body as Record<string, unknown>;
+  const validType = type === "view" || type === "open";
+  const validResource = resourceType === "file" || resourceType === "dir";
+  if (!(validType && validResource && typeof path === "string" && path.length > 0)) {
+    return null;
+  }
+  return { type, path, resourceType };
 };
 
 // Handle events API routes
@@ -36,16 +54,16 @@ const handleEventsRoute = async (ctx: RouteContext): Promise<boolean> => {
   }
 
   try {
-    const body = (await parseJsonBody(ctx.req)) as {
-      type: "view" | "open";
-      path: string;
-      resourceType: "file" | "dir";
-    };
+    const parsed = parseEventBody(await parseJsonBody(ctx.req));
+    if (!parsed) {
+      sendText(ctx.res, 400, "Invalid event payload");
+      return true;
+    }
 
     // Only record events for resources inside the served directory.
-    const absolutePath = resolveSafePath(ctx.config.directory, body.path);
+    const absolutePath = resolveSafePath(ctx.config.directory, parsed.path);
     if (absolutePath) {
-      ctx.eventService.recordEvent(body.type, absolutePath, body.resourceType);
+      ctx.eventService.recordEvent(parsed.type, absolutePath, parsed.resourceType);
     }
     sendJson(ctx.res, 204, {});
     return true;
@@ -56,48 +74,110 @@ const handleEventsRoute = async (ctx: RouteContext): Promise<boolean> => {
   }
 };
 
+// Pure helper: resolve the directory scope for analytics API endpoints.
+// Returns `{ ok: true, directory: null }` for `all=true`, a validated path
+// inside `servedRoot`, or `{ ok: false }` when a supplied directory escapes root.
+const resolveAnalyticsScope = (
+  url: URL,
+  servedRoot: string
+): { ok: true; directory: string | null } | { ok: false } => {
+  if (url.searchParams.get("all") === "true") {
+    return { ok: true, directory: null };
+  }
+  const requested = url.searchParams.get("directory");
+  if (!requested) {
+    return { ok: true, directory: servedRoot };
+  }
+  const safePath = resolveSafePath(servedRoot, requested);
+  return safePath ? { ok: true, directory: safePath } : { ok: false };
+};
+
+// Pure helper: parse and bound the `days` query parameter for timeseries.
+const parseTimeseriesDays = (raw: string | null): number | null => {
+  if (!raw) {
+    return 7;
+  }
+  if (!DIGITS_REGEX.test(raw)) {
+    return null;
+  }
+  const days = Number.parseInt(raw, 10);
+  if (days < 1 || days > MAX_TIMESERIES_DAYS) {
+    return null;
+  }
+  return days;
+};
+
+// Handle GET /api/analytics
+const handleAnalyticsData = async (
+  ctx: RouteContext,
+  eventService: EventService
+): Promise<void> => {
+  const scope = resolveAnalyticsScope(ctx.url, ctx.config.directory);
+  if (!scope.ok) {
+    sendJson(ctx.res, 403, { error: "Path outside served directory" });
+    return;
+  }
+
+  try {
+    const analytics = await eventService.getAnalytics(scope.directory);
+    sendJson(ctx.res, 200, analytics);
+  } catch (err) {
+    console.error("[events] Failed to get analytics:", err);
+    sendJson(ctx.res, 500, { error: "Failed to get analytics" });
+  }
+};
+
+// Handle GET /api/analytics/timeseries
+const handleAnalyticsTimeseries = async (
+  ctx: RouteContext,
+  eventService: EventService
+): Promise<void> => {
+  const scope = resolveAnalyticsScope(ctx.url, ctx.config.directory);
+  if (!scope.ok) {
+    sendJson(ctx.res, 403, { error: "Path outside served directory" });
+    return;
+  }
+
+  const days = parseTimeseriesDays(ctx.url.searchParams.get("days"));
+  if (days === null) {
+    sendJson(ctx.res, 400, {
+      error: `Invalid days parameter: must be an integer 1-${MAX_TIMESERIES_DAYS}`,
+    });
+    return;
+  }
+
+  try {
+    const timeSeries = await eventService.getActivityTimeSeries(scope.directory, days);
+    sendJson(ctx.res, 200, timeSeries);
+  } catch (err) {
+    console.error("[events] Failed to get timeseries:", err);
+    sendJson(ctx.res, 500, { error: "Failed to get timeseries" });
+  }
+};
+
 // Handle analytics API routes
 const handleAnalyticsRoute = async (ctx: RouteContext): Promise<boolean> => {
-  // Analytics data endpoint
-  if (ctx.pathname === "/api/analytics" && ctx.req.method === "GET") {
-    if (!ctx.eventService) {
-      sendJson(ctx.res, 501, { error: "Events disabled" });
-      return true;
-    }
-
-    try {
-      const directory = ctx.url.searchParams.get("directory") || undefined;
-      const analytics = await ctx.eventService.getAnalytics(directory);
-      sendJson(ctx.res, 200, analytics);
-      return true;
-    } catch (err) {
-      console.error("[events] Failed to get analytics:", err);
-      sendJson(ctx.res, 500, { error: "Failed to get analytics" });
-      return true;
-    }
+  if (ctx.req.method !== "GET") {
+    return false;
   }
 
-  // Analytics timeseries endpoint
-  if (ctx.pathname === "/api/analytics/timeseries" && ctx.req.method === "GET") {
-    if (!ctx.eventService) {
-      sendJson(ctx.res, 501, { error: "Events disabled" });
-      return true;
-    }
-
-    try {
-      const directory = ctx.url.searchParams.get("directory");
-      const days = Number.parseInt(ctx.url.searchParams.get("days") || "7", 10);
-      const timeSeries = await ctx.eventService.getActivityTimeSeries(directory, days);
-      sendJson(ctx.res, 200, timeSeries);
-      return true;
-    } catch (err) {
-      console.error("[events] Failed to get timeseries:", err);
-      sendJson(ctx.res, 500, { error: "Failed to get timeseries" });
-      return true;
-    }
+  const isData = ctx.pathname === "/api/analytics";
+  const isTimeseries = ctx.pathname === "/api/analytics/timeseries";
+  if (!(isData || isTimeseries)) {
+    return false;
   }
 
-  return false;
+  if (!ctx.eventService) {
+    sendJson(ctx.res, 501, { error: "Events disabled" });
+    return true;
+  }
+
+  if (isData) {
+    await handleAnalyticsData(ctx, ctx.eventService);
+  } else {
+    await handleAnalyticsTimeseries(ctx, ctx.eventService);
+  }
+  return true;
 };
 
 // Handle markdown API routes
@@ -106,7 +186,7 @@ const handleMarkdownRoute = async (ctx: RouteContext): Promise<boolean> => {
     return false;
   }
 
-  // Get raw markdown content (constrained to the served directory)
+  // Get raw markdown content (constrained to `.md` files inside the served directory)
   if (ctx.pathname === "/api/markdown/raw" && ctx.req.method === "GET") {
     const markdownPath = ctx.url.searchParams.get("path");
     if (!markdownPath) {
@@ -117,6 +197,11 @@ const handleMarkdownRoute = async (ctx: RouteContext): Promise<boolean> => {
     const absolutePath = resolveSafePath(ctx.config.directory, markdownPath);
     if (!absolutePath) {
       sendText(ctx.res, 403, "Path outside served directory");
+      return true;
+    }
+
+    if (!absolutePath.endsWith(".md")) {
+      sendText(ctx.res, 403, "Only markdown files can be read");
       return true;
     }
 
@@ -135,7 +220,15 @@ const handleMarkdownRoute = async (ctx: RouteContext): Promise<boolean> => {
 
 // Handle PATCH / DELETE /api/highlights/:id
 const handleHighlightItemRoute = async (ctx: RouteContext, db: DatabaseHandle): Promise<void> => {
-  const highlightId = ctx.pathname.slice(HIGHLIGHTS_PREFIX.length);
+  const rawId = ctx.pathname.slice(HIGHLIGHTS_PREFIX.length);
+  let highlightId: string;
+  try {
+    highlightId = decodeURIComponent(rawId);
+  } catch {
+    sendText(ctx.res, 400, "Invalid highlight ID");
+    return;
+  }
+
   if (!highlightId || highlightId.includes("/")) {
     sendText(ctx.res, 400, "Invalid highlight ID");
     return;

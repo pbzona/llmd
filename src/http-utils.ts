@@ -1,7 +1,8 @@
 // Shared HTTP helpers used by the server and its route handlers.
 
+import { realpathSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { isAbsolute, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
 
 // Maximum accepted request body size (1 MB) to bound memory usage.
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -39,28 +40,59 @@ export const sendText = (res: ServerResponse, statusCode: number, message: strin
   sendResponse(res, statusCode, { "Content-Type": "text/plain" }, message);
 };
 
+// Pure function: safely parse a request URL, returning null when the URL or
+// Host header is malformed.
+export const parseRequestUrl = (req: IncomingMessage): URL | null => {
+  const host = req.headers.host || "localhost";
+  try {
+    return new URL(req.url ?? "/", `http://${host}`);
+  } catch {
+    return null;
+  }
+};
+
 // Helper: parse a JSON request body, rejecting bodies that exceed the size cap.
 export const parseJsonBody = async (req: IncomingMessage): Promise<unknown> =>
   new Promise((resolvePromise, reject) => {
-    let body = "";
+    const chunks: Buffer[] = [];
     let size = 0;
-    req.on("data", (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
-        reject(new Error("Request body too large"));
-        req.destroy();
+    let settled = false;
+
+    const onData = (chunk: Buffer): void => {
+      if (settled) {
         return;
       }
-      body += chunk.toString();
-    });
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        settled = true;
+        req.off("data", onData);
+        req.resume();
+        reject(new Error("Request body too large"));
+        return;
+      }
+      chunks.push(chunk);
+    };
+
+    req.on("data", onData);
     req.on("end", () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
       try {
+        const body = Buffer.concat(chunks).toString("utf-8");
         resolvePromise(body ? JSON.parse(body) : {});
       } catch (err) {
         reject(err);
       }
     });
-    req.on("error", reject);
+    req.on("error", (err) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      reject(err);
+    });
   });
 
 // Pure function: extract the hostname (without port) from a Host header value.
@@ -89,14 +121,58 @@ export const isLocalRequest = (req: IncomingMessage): boolean => {
   }
 };
 
-// Pure function: resolve a user-supplied path against a root directory,
-// returning the absolute path only if it stays within the root. Returns null
-// for any path (absolute or containing "..") that escapes the root.
+// Pure function: check whether `candidate` equals `root` or lies beneath it.
+const isWithinRoot = (root: string, candidate: string): boolean => {
+  if (candidate === root) {
+    return true;
+  }
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  return candidate.startsWith(prefix);
+};
+
+// Side effect: resolve symlinks for `target` (or its nearest existing ancestor).
+const resolveRealTarget = (target: string): string | null => {
+  const trailing: string[] = [];
+  let current = target;
+
+  while (true) {
+    try {
+      const realAncestor = realpathSync(current);
+      return trailing.length > 0 ? resolve(realAncestor, ...trailing) : realAncestor;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) {
+        return null;
+      }
+      trailing.unshift(basename(current));
+      current = parent;
+    }
+  }
+};
+
+// Side effect: resolve a user-supplied path against a root directory,
+// returning the absolute path only if it stays within the root (both lexically
+// and after resolving symlinks on disk). Returns null for any path that escapes
+// the root.
 export const resolveSafePath = (root: string, input: string): string | null => {
   const rootResolved = resolve(root);
   const resolved = isAbsolute(input) ? resolve(input) : resolve(rootResolved, input);
-  if (resolved === rootResolved || resolved.startsWith(rootResolved + sep)) {
+  if (!isWithinRoot(rootResolved, resolved)) {
+    return null;
+  }
+
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(rootResolved);
+  } catch {
+    // Root does not exist on disk (e.g. virtual paths in unit tests).
     return resolved;
   }
-  return null;
+
+  const realTarget = resolveRealTarget(resolved);
+  if (!(realTarget && isWithinRoot(realRoot, realTarget))) {
+    return null;
+  }
+
+  return resolved;
 };

@@ -13,11 +13,17 @@ import {
   hasSourceMaps,
 } from "./client-assets";
 import { initEventService } from "./events";
-import { resolveSafePath, sendResponse, sendText } from "./http-utils";
+import {
+  isLocalRequest,
+  parseRequestUrl,
+  resolveSafePath,
+  sendResponse,
+  sendText,
+} from "./http-utils";
 import { processMarkdown } from "./markdown";
 import { handleApiRoute } from "./routes/api";
 import { generateErrorPage, generateIndexPage, generateMarkdownPage } from "./template";
-import { getTheme } from "./theme-config";
+import { getTheme, isDarkColor } from "./theme-config";
 import type { Config, EventService, MarkdownFile } from "./types";
 import { cleanupAllWatchers, unwatchFile, watchFile } from "./watcher";
 
@@ -79,7 +85,7 @@ const resolveCodeTheme = (config: Config): string => {
   if (theme.codeTheme) {
     return theme.codeTheme;
   }
-  return config.theme === "light" || config.theme === "solarized" ? "github-light" : "github-dark";
+  return isDarkColor(theme.colors.bg) ? "github-dark" : "github-light";
 };
 
 // Helper: handle markdown file view. Serves clean HTML; highlights are
@@ -108,7 +114,7 @@ const handleMarkdownView = async (params: {
 
   try {
     const filename = viewPath.split("/").pop() ?? viewPath;
-    const { html, toc } = await processMarkdown(markdown, resolveCodeTheme(config));
+    const { html, toc } = await processMarkdown(markdown, resolveCodeTheme(config), viewPath);
     const page = generateMarkdownPage({
       html,
       toc,
@@ -145,12 +151,16 @@ const handleAnalyticsPage = async (params: {
   const { url, config, files, clientScript, res, eventService } = params;
   try {
     const showAllHistory = url.searchParams.get("all") === "true";
-    const directory = showAllHistory
-      ? undefined
-      : url.searchParams.get("directory") || config.directory;
+    const requestedDir = url.searchParams.get("directory");
+    let directory: string | null = null;
+    if (!showAllHistory) {
+      directory = requestedDir
+        ? (resolveSafePath(config.directory, requestedDir) ?? config.directory)
+        : config.directory;
+    }
 
     const analytics = await eventService.getAnalytics(directory);
-    analytics.timeSeries = await eventService.getActivityTimeSeries(directory || null, 7);
+    analytics.timeSeries = await eventService.getActivityTimeSeries(directory, 7);
 
     const { generateAnalyticsPage } = await import("./analytics-template");
     const html = generateAnalyticsPage({
@@ -335,7 +345,11 @@ const createHandler = (
   const ctx: RequestContext = { config, files, clientScript, eventService };
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const url = new URL(req.url ?? "/", `http://${req.headers.host}`);
+    const url = parseRequestUrl(req);
+    if (!url) {
+      sendText(res, 400, "Bad Request");
+      return;
+    }
     logPageRequest(req.method, url.pathname);
 
     if (await handleApiRoute({ req, res, pathname: url.pathname, url, config, eventService })) {
@@ -354,13 +368,15 @@ const createHandler = (
 const handleWebSocketMessage = (ws: WatchSocket, message: Buffer, config: Config): void => {
   try {
     const data = JSON.parse(message.toString());
-    if (data.type === "watch" && typeof data.file === "string") {
-      if (!ws.files) {
-        ws.files = new Set();
-      }
-      ws.files.add(data.file);
+    if (data.type === "watch" && typeof data.file === "string" && data.file.endsWith(".md")) {
       // biome-ignore lint/suspicious/noExplicitAny: ws subscriber compatibility
-      watchFile(config.directory, data.file, ws as any);
+      const watchKey = watchFile(config.directory, data.file, ws as any);
+      if (watchKey) {
+        if (!ws.files) {
+          ws.files = new Set();
+        }
+        ws.files.add(watchKey);
+      }
     }
   } catch (err) {
     console.error("[ws] Failed to parse message:", err);
@@ -375,14 +391,14 @@ const setupWebSocketServer = (
   const wss = new WebSocketServer({ noServer: true });
 
   server.on("upgrade", (request, socket, head) => {
-    const url = new URL(request.url ?? "/", `http://${request.headers.host}`);
-    if (url.pathname === "/_ws") {
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit("connection", ws, request);
-      });
-    } else {
+    const url = parseRequestUrl(request);
+    if (!(url && url.pathname === "/_ws" && isLocalRequest(request))) {
       socket.destroy();
+      return;
     }
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      wss.emit("connection", ws, request);
+    });
   });
 
   wss.on("connection", (ws: WatchSocket) => {
@@ -428,10 +444,26 @@ export const startServer = async (config: Config, files: MarkdownFile[]): Promis
 
   const wss = config.watch ? setupWebSocketServer(server, config) : undefined;
 
-  // Start listening
-  await new Promise<void>((resolve) => {
-    server.listen(config.port, "localhost", resolve);
-  });
+  // Start listening (reject cleanly on port errors such as EADDRINUSE)
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error): void => {
+        server.off("listening", onListening);
+        reject(err);
+      };
+      const onListening = (): void => {
+        server.off("error", onError);
+        resolve();
+      };
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen(config.port, "localhost");
+    });
+  } catch (err) {
+    eventService?.close();
+    wss?.close();
+    throw err;
+  }
 
   // Get actual assigned port (important when using port 0)
   const address = server.address();
