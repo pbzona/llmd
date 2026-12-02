@@ -36,6 +36,9 @@ let pendingAnchor: Anchor | null = null;
 
 // Details popup (edit note + delete) for an existing highlight.
 let detailsPopup: { el: HTMLElement; highlightId: string } | null = null;
+// Tracks whether the current pointer gesture started inside a popup so dragging
+// a selection out of a note textarea does not dismiss the popup.
+let pointerStartedInsidePopup = false;
 
 // The relative resource path for the current view (decoded, so files with
 // spaces or non-ASCII names match what the server has on disk).
@@ -76,9 +79,12 @@ const positionPopup = (el: HTMLElement, anchor: DOMRect, preferred: Placement): 
   const fitsBelow = below + height <= window.innerHeight - POPUP_MARGIN_PX;
   const fitsAbove = above >= POPUP_MARGIN_PX;
   const useAbove = preferred === "above" ? fitsAbove || !fitsBelow : fitsAbove && !fitsBelow;
+  const rawTop = useAbove ? above : below;
+  const maxTop = Math.max(POPUP_MARGIN_PX, window.innerHeight - height - POPUP_MARGIN_PX);
+  const clampedTop = Math.max(POPUP_MARGIN_PX, Math.min(rawTop, maxTop));
 
   el.style.left = `${left + window.scrollX}px`;
-  el.style.top = `${(useAbove ? above : below) + window.scrollY}px`;
+  el.style.top = `${clampedTop + window.scrollY}px`;
 };
 
 // Build a popup shell: a titled header with a close button.
@@ -217,6 +223,7 @@ const buildDeleteButton = (highlight: Highlight, errorEl: HTMLElement): HTMLButt
 // Activating the same highlight again closes it.
 const toggleDetailsPopup = (highlight: Highlight, anchor: DOMRect): void => {
   const wasOpenForSame = detailsPopup?.highlightId === highlight.id;
+  hideCreatePopup();
   closeDetailsPopup();
   if (wasOpenForSame) {
     return;
@@ -317,7 +324,12 @@ const scrollToFragmentHighlight = (behavior: ScrollBehavior): void => {
   if (!hash.startsWith(FRAGMENT_PREFIX)) {
     return;
   }
-  const id = decodeURIComponent(hash.slice(FRAGMENT_PREFIX.length));
+  let id: string;
+  try {
+    id = decodeURIComponent(hash.slice(FRAGMENT_PREFIX.length));
+  } catch {
+    return;
+  }
   if (id) {
     scrollToHighlight(id, behavior);
   }
@@ -435,6 +447,7 @@ const syncCreatePopupToSelection = (): void => {
     return;
   }
 
+  closeDetailsPopup();
   pendingAnchor = buildAnchor(canonical.text, canonical.start, canonical.end);
   if (!createPopup) {
     createPopup = buildCreatePopup();
@@ -447,12 +460,25 @@ const syncCreatePopupToSelection = (): void => {
 const isInsidePopup = (target: EventTarget | null): boolean =>
   target instanceof Element && target.closest(".highlight-popup") !== null;
 
+const handleDocumentMouseDown = (e: MouseEvent): void => {
+  pointerStartedInsidePopup = isInsidePopup(e.target);
+};
+
 // The selection is only final after the browser has processed the event (a
 // click inside an existing selection collapses it after mouseup).
 const handleSelectionGesture = (e: Event): void => {
-  if (!isInsidePopup(e.target)) {
-    setTimeout(syncCreatePopupToSelection, 0);
+  const fromMouse = e.type === "mouseup";
+  if (fromMouse && pointerStartedInsidePopup) {
+    // Clear after the synchronous click event that follows mouseup.
+    setTimeout(() => {
+      pointerStartedInsidePopup = false;
+    }, 0);
+    return;
   }
+  if (isInsidePopup(e.target)) {
+    return;
+  }
+  setTimeout(syncCreatePopupToSelection, 0);
 };
 
 const handleKeyUp = (e: KeyboardEvent): void => {
@@ -470,6 +496,11 @@ const handleKeyDown = (e: KeyboardEvent): void => {
 };
 
 const handleDocumentClick = (e: MouseEvent): void => {
+  const startedInside = pointerStartedInsidePopup;
+  pointerStartedInsidePopup = false;
+  if (startedInside) {
+    return;
+  }
   const target = e.target instanceof Element ? e.target : null;
   const keepsDetailsOpen = isInsidePopup(target) || target?.closest(DETAILS_TRIGGER_SELECTOR);
   if (!keepsDetailsOpen) {
@@ -485,6 +516,7 @@ const start = async (root: HTMLElement): Promise<void> => {
   }
 
   root.addEventListener("click", handleMarkClick);
+  document.addEventListener("mousedown", handleDocumentMouseDown, true);
   document.addEventListener("click", handleDocumentClick);
   document.addEventListener("mouseup", handleSelectionGesture);
   document.addEventListener("keyup", handleKeyUp);

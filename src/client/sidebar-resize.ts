@@ -34,7 +34,7 @@ const initSidebarResize = () => {
 
     // Constrain width between 200px and 600px
     const constrainedWidth = Math.max(200, Math.min(600, newWidth));
-    sidebar.style.width = `${constrainedWidth}px`;
+    sidebar.style.setProperty("--sidebar-width", `${constrainedWidth}px`);
 
     // Store width in localStorage
     localStorage.setItem("llmd-sidebar-width", constrainedWidth.toString());
@@ -58,7 +58,7 @@ const initSidebarResize = () => {
   if (savedWidth) {
     const width = Number.parseInt(savedWidth, 10);
     if (width >= 200 && width <= 600) {
-      sidebar.style.width = `${width}px`;
+      sidebar.style.setProperty("--sidebar-width", `${width}px`);
     }
   }
 };
