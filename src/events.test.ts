@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { initEventService } from "./events";
+import { createHighlight, getHighlightsByDirectory, getResourceByPath } from "./highlights";
 import type { Config } from "./types";
 
 // Test fixture directory
@@ -348,6 +349,81 @@ describe("Event Service", () => {
     const statsAfter = await service!.getDatabaseStats();
     expect(statsAfter.totalEvents).toBe(0);
     expect(statsAfter.totalResources).toBe(0);
+
+    service!.close();
+    cleanupTestDirectory();
+  });
+
+  test("cleanupOldEvents preserves resources with highlights", async () => {
+    process.env.LLMD_ENABLE_EVENTS = "true";
+    setupTestDirectory();
+
+    const config = createTestConfig(TEST_DIR);
+    const service = initEventService(config, ":memory:");
+
+    await service!.getAnalytics();
+    const readmePath = join(TEST_DIR, "README.md");
+    const db = service!.getDatabase();
+    const resource = getResourceByPath(db, readmePath);
+    expect(resource).not.toBeNull();
+
+    createHighlight({
+      db,
+      resourceId: resource!.id,
+      exact: "Test",
+      prefix: "",
+      suffix: "",
+    });
+
+    await service!.cleanupOldEvents(0);
+
+    const remaining = getHighlightsByDirectory(db, TEST_DIR);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]?.exact).toBe("Test");
+
+    service!.close();
+    cleanupTestDirectory();
+  });
+
+  test("getAnalytics(null) returns all history and directory filter avoids sibling collisions", async () => {
+    process.env.LLMD_ENABLE_EVENTS = "true";
+    setupTestDirectory();
+
+    const siblingDir = join(TEST_DIR, "docs2");
+    mkdirSync(siblingDir, { recursive: true });
+    writeFileSync(join(siblingDir, "other.md"), "# Other");
+
+    const config = createTestConfig(TEST_DIR);
+    const service = initEventService(config, ":memory:");
+
+    await service!.getAnalytics();
+    service!.recordEvent("view", join(TEST_DIR, "docs", "guide.md"), "file");
+    service!.recordEvent("view", join(siblingDir, "other.md"), "file");
+
+    // Insert an event from an unrelated directory to verify All History (`null`).
+    const externalPath = "/tmp/other-project/notes.md";
+    service!.recordEvent("view", externalPath, "file");
+
+    const docsAnalytics = await service!.getAnalytics(join(TEST_DIR, "docs"));
+    expect(docsAnalytics.mostViewed.map((d) => d.name)).toEqual(["guide.md"]);
+
+    const allHistory = await service!.getAnalytics(null);
+    expect(allHistory.mostViewed.map((d) => d.path)).toContain(externalPath);
+    expect(allHistory.mostViewed.map((d) => d.name)).toContain("guide.md");
+    expect(allHistory.totalViewedDocuments).toBe(3);
+
+    service!.close();
+    cleanupTestDirectory();
+  });
+
+  test("cleanupOldEvents rejects negative days", async () => {
+    process.env.LLMD_ENABLE_EVENTS = "true";
+    setupTestDirectory();
+
+    const config = createTestConfig(TEST_DIR);
+    const service = initEventService(config, ":memory:");
+
+    await expect(service!.cleanupOldEvents(-5)).rejects.toThrow("non-negative");
 
     service!.close();
     cleanupTestDirectory();

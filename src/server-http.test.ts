@@ -3,12 +3,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createConnection, type Socket } from "node:net";
+import { createConnection, createServer as createNetServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scanMarkdownFiles } from "./scanner";
 import { getServerUrl, type ServerHandle, startServer } from "./server";
 import type { Config } from "./types";
+import { watchFile } from "./watcher";
 
 let server: ServerHandle;
 let baseUrl: string;
@@ -111,6 +112,135 @@ describe("Server security", () => {
       body: JSON.stringify({ type: "view", path: "readme.md", resourceType: "file" }),
     });
     expect(res.status).toBe(403);
+  });
+
+  test("rejects non-markdown files on /api/markdown/raw", async () => {
+    writeFileSync(join(docsDir, ".env"), "SECRET=123\n");
+    const res = await fetch(`${baseUrl}/api/markdown/raw?path=.env`);
+    expect(res.status).toBe(403);
+  });
+
+  test("validates /api/events and /api/analytics/timeseries inputs", async () => {
+    const badEvent = await fetch(`${baseUrl}/api/events`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "bogus", path: "readme.md", resourceType: "file" }),
+    });
+    expect(badEvent.status).toBe(400);
+
+    const badDays = await fetch(`${baseUrl}/api/analytics/timeseries?days=9999`);
+    expect(badDays.status).toBe(400);
+
+    const outsideDir = await fetch(`${baseUrl}/api/analytics?directory=/etc`);
+    expect(outsideDir.status).toBe(403);
+  });
+
+  test("escapes untrusted directory parameter on /analytics page", async () => {
+    const res = await fetch(
+      `${baseUrl}/analytics?directory=${encodeURIComponent("<script>alert(1)</script>")}`
+    );
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    expect(body).not.toContain("<script>alert(1)</script>");
+  });
+
+  test("returns 400 on malformed Host header instead of crashing", async () => {
+    const socket = createConnection({ host: server.hostname, port: server.port });
+    try {
+      await once(socket, "connect");
+      socket.write("GET / HTTP/1.1\r\nHost: bad host\r\nConnection: close\r\n\r\n");
+      const [chunk] = (await once(socket, "data")) as [Buffer];
+      expect(chunk.toString()).toContain("400");
+    } finally {
+      socket.destroy();
+    }
+  });
+
+  test("rejects startServer cleanly when port is already in use", async () => {
+    const files = await scanMarkdownFiles(docsDir, 5);
+    const v4Blocker = createNetServer();
+    await new Promise<void>((resolve) => v4Blocker.listen(0, "127.0.0.1", resolve));
+    const addr = v4Blocker.address();
+    const busyPort = typeof addr === "object" && addr !== null ? addr.port : 0;
+
+    // Also occupy ::1 on dual-stack hosts so "localhost" cannot fall back to IPv6.
+    const v6Blocker = createNetServer();
+    const v6Bound = await new Promise<boolean>((resolve) => {
+      v6Blocker.once("error", () => resolve(false));
+      v6Blocker.once("listening", () => resolve(true));
+      v6Blocker.listen(busyPort, "::1");
+    });
+
+    try {
+      const conflictConfig: Config = {
+        directory: docsDir,
+        port: busyPort,
+        theme: "dark",
+        open: false,
+        watch: false,
+        treeDepth: 5,
+      };
+      await expect(startServer(conflictConfig, files)).rejects.toThrow();
+    } finally {
+      v4Blocker.close();
+      if (v6Bound) {
+        v6Blocker.close();
+      }
+    }
+  });
+
+  test("watchFile rejects path traversal outside served root", () => {
+    const fakeWs = {
+      send: () => {
+        // No-op stub for WebSocket.send
+      },
+    } as unknown as Parameters<typeof watchFile>[2];
+    expect(watchFile(docsDir, "../../../../etc/passwd", fakeWs)).toBeNull();
+  });
+
+  test("rejects cross-origin WebSocket upgrades on /_ws", async () => {
+    const files = await scanMarkdownFiles(docsDir, 5);
+    const watchServer = await startServer(
+      {
+        directory: docsDir,
+        port: 0,
+        theme: "dark",
+        open: false,
+        watch: true,
+        treeDepth: 5,
+      },
+      files
+    );
+
+    const socket = createConnection({ host: watchServer.hostname, port: watchServer.port });
+    try {
+      await once(socket, "connect");
+      socket.write(
+        [
+          "GET /_ws HTTP/1.1",
+          `Host: ${watchServer.hostname}:${watchServer.port}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Origin: http://evil.example.com",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Version: 13",
+          "",
+          "",
+        ].join("\r\n")
+      );
+
+      let receivedUpgrade = false;
+      socket.on("data", (chunk) => {
+        if (chunk.toString().includes("101 Switching Protocols")) {
+          receivedUpgrade = true;
+        }
+      });
+      await once(socket, "close");
+      expect(receivedUpgrade).toBe(false);
+    } finally {
+      socket.destroy();
+      await watchServer.stop();
+    }
   });
 });
 

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { createConfig, parseArgs, parseCli } from "./cli";
+import { join } from "node:path";
+import { createConfig, parseArgs, parseCli, validateConfig } from "./cli";
 
 describe("parseArgs", () => {
   test("parses path argument", () => {
@@ -136,6 +137,27 @@ describe("parseArgs", () => {
     expect(result.flags.exportPath).toBeUndefined();
     expect(result.flags.theme).toBe("dark");
   });
+
+  test("does not parse short flags as export path", () => {
+    const result = parseArgs(["export", "-h"]);
+    expect(result.flags.export).toBe(true);
+    expect(result.flags.exportPath).toBeUndefined();
+    expect(result.flags.help).toBe(true);
+  });
+
+  test("does not treat bare analytics command as path", () => {
+    const result = parseArgs(["analytics"]);
+    expect(result.flags.analytics).toBe(true);
+    expect(result.flags.analyticsSubcommand).toBe("view");
+    expect(result.path).toBeUndefined();
+  });
+
+  test("does not consume --help as archive show path", () => {
+    const result = parseArgs(["archive", "show", "--help"]);
+    expect(result.flags.archive).toBe(true);
+    expect(result.flags.archivePath).toBeUndefined();
+    expect(result.flags.help).toBe(true);
+  });
 });
 
 describe("createConfig", () => {
@@ -197,5 +219,25 @@ describe("parseCli", () => {
     expect(config.treeDepth).toBe(3);
     expect(config.watch).toBe(true);
     expect(config.open).toBe(false);
+  });
+
+  test("parses bare analytics command without treating it as a directory", () => {
+    const result = parseCli(["analytics", "--no-open"]);
+    expect(result.type).toBe("config");
+    if (result.type === "config") {
+      expect(result.config.openToAnalytics).toBe(true);
+    }
+  });
+
+  test("rejects negative --days for db cleanup", () => {
+    expect(() => parseCli(["db", "cleanup", "--days", "-5"])).toThrow("non-negative");
+  });
+
+  test("validateConfig rejects non-directory paths and missing initial files", () => {
+    const nonDirConfig = createConfig(parseArgs(["package.json"]));
+    expect(() => validateConfig(nonDirConfig)).toThrow("Not a directory");
+
+    const missingFileConfig = createConfig(parseArgs([join(".", "definitely-missing-file.md")]));
+    expect(() => validateConfig(missingFileConfig)).toThrow("File not found");
   });
 });

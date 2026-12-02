@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { getAvailableThemes, getTheme, validateCustomThemes } from "./theme-config";
+import { getAvailableThemes, getTheme, isDarkColor, validateCustomThemes } from "./theme-config";
 
 const NEW_THEME_NAMES = ["vesper", "folio", "ember"] as const;
 const NEW_THEME_DESIGNS = {
@@ -140,5 +140,35 @@ describe("custom theme config", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  test("rejects custom themes with invalid headingColor or codeTheme", () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {
+      // Suppress expected warnings during validation test.
+    });
+    try {
+      const themes = validateCustomThemes({
+        badCodeTheme: { ...VALID_CUSTOM_THEME, codeTheme: 123 },
+        badHeading: {
+          ...VALID_CUSTOM_THEME,
+          colors: { ...VALID_CUSTOM_THEME.colors, headingColor: 42 },
+        },
+      });
+      expect(themes).toEqual({});
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe("isDarkColor", () => {
+  test("classifies 3-digit, 6-digit, 8-digit hex and rgb colors by luminance", () => {
+    expect(isDarkColor("#fff")).toBe(false);
+    expect(isDarkColor("#000")).toBe(true);
+    expect(isDarkColor("#1a1a1aff")).toBe(true);
+    expect(isDarkColor("#900000")).toBe(true);
+    expect(isDarkColor("#00ffff")).toBe(false);
+    expect(isDarkColor("rgb(255, 255, 255)")).toBe(false);
+    expect(isDarkColor("rgb(10, 10, 10)")).toBe(true);
   });
 });

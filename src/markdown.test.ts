@@ -138,6 +138,43 @@ describe("renderMarkdown", () => {
 
     expect(html).toContain("<table>");
   });
+
+  test("does not rewrite markdown links inside code blocks or inline code", () => {
+    const markdown = "Inline `[doc](./a.md)`\n\n```markdown\n[doc](./b.md)\n```\n";
+    const html = renderMarkdown(markdown);
+
+    expect(html).toContain("[doc](./a.md)");
+    expect(html).toContain("[doc](./b.md)");
+    expect(html).not.toContain("/view/a.md");
+    expect(html).not.toContain("/view/b.md");
+  });
+
+  test("resolves relative markdown links against the current file directory", () => {
+    const markdown = "[API](./api.md) and [Root](../README.md#top)";
+    const html = renderMarkdown(markdown, "docs/sub/guide.md");
+
+    expect(html).toContain('href="/view/docs/sub/api.md"');
+    expect(html).toContain('href="/view/docs/README.md#top"');
+  });
+});
+
+describe("extractHeadings edge cases", () => {
+  test("ignores backtick fences inside tilde code blocks", () => {
+    const markdown = "# Start\n\n~~~markdown\n```bash\n# not a heading\n```\n~~~\n\n## End";
+    const headings = extractHeadings(markdown);
+
+    expect(headings.map((h) => h.text)).toEqual(["Start", "End"]);
+  });
+
+  test("extracts setext headings in sync with rendered HTML", async () => {
+    const markdown = "Main Title\n==========\n\n## Sub\n";
+    const { html, toc } = await processMarkdown(markdown, "github-light");
+
+    expect(toc).toContain('href="#main-title"');
+    expect(html).toContain('id="main-title"');
+    expect(toc).toContain('href="#sub"');
+    expect(html).toContain('id="sub"');
+  });
 });
 
 describe("generateTOC", () => {
@@ -171,6 +208,18 @@ describe("generateTOC", () => {
     expect(toc).toContain("<code>baz</code>");
     expect(toc).not.toContain("`foo`");
     expect(toc).not.toContain("`bar`");
+  });
+
+  test("escapes HTML in heading text and inline code in TOC", () => {
+    const headings = [
+      { level: 1, text: "The <script>alert(1)</script> & `<div>` tag", id: "the-tag" },
+    ];
+    const toc = generateTOC(headings);
+
+    expect(toc).not.toContain("<script>");
+    expect(toc).not.toContain("<div>");
+    expect(toc).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(toc).toContain("<code>&lt;div&gt;</code>");
   });
 });
 
@@ -227,6 +276,14 @@ describe("processMarkdown", () => {
     const { html } = await processMarkdown(markdown, "github-light");
 
     expect(html).toContain("/view/file.md");
+  });
+
+  test("highlights non-word language fences and tolerates unknown code themes", async () => {
+    const markdown = "```c++\nint main() { return 0; }\n```\n";
+    const { html } = await processMarkdown(markdown, "not-a-bundled-shiki-theme");
+
+    expect(html).toContain("shiki");
+    expect(html).toContain("int main()");
   });
 });
 
