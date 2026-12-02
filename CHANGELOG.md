@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.3] - 2026-12-02
+
+### Security
+
+- Reject non-local / cross-origin WebSocket upgrade requests on `/_ws` and constrain watched file paths with `resolveSafePath`
+- Restrict `/api/markdown/raw` to `.md` files and resolve symlinks in `resolveSafePath` so symlinks cannot escape the served root
+- Escape untrusted directory parameters on `/analytics`, replace inline `onclick` tab handlers with links, and HTML-escape heading text in the table of contents
+- Use `execFileSync` instead of shell interpolation when cloning/updating docs in `llmd docs`
+
+### Fixed
+
+- `llmd db cleanup` no longer cascade-deletes highlights attached to files without recent view events, and rejects negative `--days`
+- Bare `llmd analytics` (and `export -h`, `archive show --help`) no longer misparses command names or flags as path arguments
+- Analytics "All History" tab (`/analytics?all=true`) now queries all tracked history instead of falling back to the current directory
+- Analytics directory queries no longer match sibling-prefix directories or treat `_`/`%` as SQL wildcards, overview cards show uncapped document counts, and bar chart dates no longer shift by local timezone
+- Markdown link rewriting no longer mutates link syntax inside code blocks/inline code and resolves relative `.md` links against the current file's directory
+- TOC heading extraction now uses `marked`'s lexer so nested code fences and setext headings stay in sync with rendered heading IDs
+- Unsupported Shiki `codeTheme` values fall back cleanly to `github-dark` instead of failing every code block, non-word code fence languages (`c++`, `shell-session`) are highlighted, and concurrent Shiki initialization is deduplicated
+- File watcher keys watches by full path and retries re-arming across atomic editor saves instead of leaving dead watchers
+- Server handles malformed `Host` headers with `400`, rejects `startServer` cleanly on port conflicts, and buffers JSON request bodies as UTF-8 `Buffer` chunks
+- Startup event scan guards against `eventService.close()` races, `collectParentDirs` stops at filesystem root, and `IGNORED_DIRECTORIES` matches the file scanner
+- `validateConfig` rejects non-directory paths and missing initial `.md` files, `computeInitialUrl` percent-encodes initial file paths, and deleted saved custom themes fall back to `dark`
+- Dark/light theme detection uses WCAG luminance (fixing 3-digit/8-digit hex and index page link contrast on non-`dark` dark themes)
+- Client highlight popups mutually exclude each other, stay clamped inside the viewport, ignore drags originating inside note textareas, and guard malformed `#highlight-` hashes; sidebar resize uses `--sidebar-width` so mobile layout still applies
+- `llmd archive show` now matches the 8-character resource ID prefixes printed by `llmd archive list`
+
+### Changed
+
+- Pinned Bun `1.4.5` in CI and release workflows
+
 ## [0.7.2] - 2026-11-27
 
 ### Fixed
