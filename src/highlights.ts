@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { DatabaseHandle } from "./types";
 
 // Pure function: generate UUID v4
@@ -102,15 +102,17 @@ export const initializeHighlightsSchema = (db: DatabaseHandle): void => {
 // Pure function: get directory path from file path
 export const getDirectoryPath = (filePath: string): string => dirname(filePath);
 
-// Pure function: escape LIKE wildcards so a directory path is matched literally
-const escapeLike = (value: string): string => value.replace(/[\\%_]/g, (char) => `\\${char}`);
+// Pure function: escape LIKE wildcards using '!' so backslashes (Windows paths)
+// never collide with the SQL ESCAPE character.
+const escapeLike = (value: string): string => value.replace(/[!%_]/g, (char) => `!${char}`);
 
 // Pure function: build a [equalsParam, likeParam] pair matching a directory and
 // everything beneath it, without prefix-collision (e.g. /docs vs /docs2).
-const directoryMatchParams = (directoryPath: string): [string, string] => [
-  directoryPath,
-  `${escapeLike(directoryPath)}/%`,
-];
+export const directoryMatchParams = (directoryPath: string): [string, string] => {
+  const normalized = resolve(directoryPath);
+  const childPrefix = normalized.endsWith(sep) ? normalized : `${normalized}${sep}`;
+  return [normalized, `${escapeLike(childPrefix)}%`];
+};
 
 // A stored highlight anchored by text-quote selector.
 export type StoredHighlight = {
@@ -197,7 +199,7 @@ export const getHighlightsByDirectory = (
            h.exact, h.prefix, h.suffix, h.notes, h.created_at
     FROM highlights h
     JOIN resources r ON h.resource_id = r.id
-    WHERE r.path = ? OR r.path LIKE ? ESCAPE '\\'
+    WHERE r.path = ? OR r.path LIKE ? ESCAPE '!'
     ORDER BY h.created_at DESC
   `);
 
@@ -327,7 +329,7 @@ export const directoryHasHighlights = (db: DatabaseHandle, directoryPath: string
     SELECT COUNT(*) as count
     FROM highlights h
     JOIN resources r ON h.resource_id = r.id
-    WHERE r.path = ? OR r.path LIKE ? ESCAPE '\\'
+    WHERE r.path = ? OR r.path LIKE ? ESCAPE '!'
   `);
 
   const result = stmt.get(...directoryMatchParams(directoryPath)) as { count: number };
@@ -401,29 +403,45 @@ export const listArchiveFiles = (): Array<{
   }
 
   const files = readdirSync(cacheDir) as string[];
+  const entries: Array<{
+    path: string;
+    size: number;
+    mtime: number;
+    resourceId: string;
+    timestamp: number;
+    originalName: string;
+  }> = [];
 
-  return files
-    .filter((file: string) => file.endsWith(".md"))
-    .map((file: string) => {
-      const filePath = join(cacheDir, file);
-      const stats = statSync(filePath);
+  for (const file of files) {
+    if (!file.endsWith(".md")) {
+      continue;
+    }
 
-      // Parse filename: {resourceId}_{timestamp}_{originalName}
-      const parts = file.split("_");
-      const resourceId = parts[0] || "";
-      const timestamp = Number.parseInt(parts[1] || "0", 10);
-      const originalName = parts.slice(2).join("_");
+    const filePath = join(cacheDir, file);
+    let stats: { size: number; mtimeMs: number };
+    try {
+      stats = statSync(filePath);
+    } catch {
+      continue;
+    }
 
-      return {
-        path: filePath,
-        size: stats.size,
-        mtime: stats.mtimeMs,
-        resourceId,
-        timestamp,
-        originalName,
-      };
-    })
-    .sort((a, b) => b.mtime - a.mtime); // Most recent first
+    // Parse filename: {resourceId}_{timestamp}_{originalName}
+    const parts = file.split("_");
+    const resourceId = parts[0] || "";
+    const timestamp = Number.parseInt(parts[1] || "0", 10);
+    const originalName = parts.slice(2).join("_");
+
+    entries.push({
+      path: filePath,
+      size: stats.size,
+      mtime: stats.mtimeMs,
+      resourceId,
+      timestamp,
+      originalName,
+    });
+  }
+
+  return entries.sort((a, b) => b.mtime - a.mtime); // Most recent first
 };
 
 // Side effect: get details for a specific backup file
@@ -441,10 +459,12 @@ export const getArchiveFileDetails = (
   const { readFileSync } = require("node:fs");
   const allFiles = listArchiveFiles();
 
-  // Find file by original name or resource ID
-  const file = allFiles.find(
-    (f) => f.originalName === searchPath || f.resourceId === searchPath || f.path === searchPath
-  );
+  // Find file by original name, full resource ID, path, or resource ID prefix
+  // (archive list displays an 8-character prefix of resourceId).
+  const file =
+    allFiles.find(
+      (f) => f.originalName === searchPath || f.resourceId === searchPath || f.path === searchPath
+    ) ?? allFiles.find((f) => searchPath.length >= 4 && f.resourceId.startsWith(searchPath));
 
   if (!file) {
     return null;

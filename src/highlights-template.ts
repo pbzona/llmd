@@ -1,6 +1,6 @@
 // Highlights page template generation
 
-import { relative, sep } from "node:path";
+import { basename, relative, sep } from "node:path";
 import { escapeAttr, escapeHtml } from "./escape";
 import { baseLayout } from "./template";
 import type { Config, MarkdownFile } from "./types";
@@ -39,10 +39,7 @@ const formatDate = (timestamp: number): string => {
 };
 
 // Helper: extract file name from path
-const getFileName = (path: string): string => {
-  const parts = path.split("/");
-  return parts.at(-1) ?? path;
-};
+const getFileName = (path: string): string => basename(path);
 
 // Pure function: path of a file relative to the served root, using URL-style
 // separators (/view/ URLs are always relative to the served root).
@@ -133,10 +130,10 @@ const generateHighlightsContent = (highlights: HighlightView[], rootDirectory: s
 const DELETE_SCRIPT = `
   <script>
     document.addEventListener('click', async (e) => {
-      const target = e.target;
-      if (!target.classList.contains('delete-highlight-btn')) return;
-      const highlightId = target.getAttribute('data-highlight-id');
-      if (!confirm('Delete this highlight?')) return;
+      const button = e.target instanceof Element ? e.target.closest('.delete-highlight-btn') : null;
+      if (!button) return;
+      const highlightId = button.getAttribute('data-highlight-id');
+      if (!highlightId || !confirm('Delete this highlight?')) return;
       try {
         const res = await fetch('/api/highlights/' + encodeURIComponent(highlightId), { method: 'DELETE' });
         if (res.ok) {

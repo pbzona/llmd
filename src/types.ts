@@ -105,6 +105,8 @@ export type AnalyticsData = {
   zeroViews: Array<{ path: string; name: string; sizeBytes: number }>;
   totalEvents: number;
   totalResources: number;
+  totalViewedDocuments?: number;
+  totalUnviewedDocuments?: number;
 };
 
 export type DatabaseStats = {
@@ -119,7 +121,7 @@ export type DatabaseStats = {
 
 export type EventService = {
   recordEvent: (type: EventType, absolutePath: string, resourceType: ResourceType) => void;
-  getAnalytics: (directory?: string) => Promise<AnalyticsData>;
+  getAnalytics: (directory?: string | null) => Promise<AnalyticsData>;
   getActivityTimeSeries: (
     directory: string | null,
     days: number

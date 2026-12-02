@@ -3,7 +3,8 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { directoryMatchParams, initializeHighlightsSchema } from "./highlights";
 import type {
   AnalyticsData,
   Config,
@@ -14,7 +15,17 @@ import type {
 } from "./types";
 
 // Directories to ignore (as subdirectories, not if they're the root)
-const IGNORED_DIRECTORIES = ["node_modules", ".git", "dist", "build", "test-fixtures"];
+const IGNORED_DIRECTORIES = [
+  "node_modules",
+  ".git",
+  ".next",
+  ".svelte-kit",
+  "dist",
+  "build",
+  ".cache",
+  ".turbo",
+  ".vercel",
+];
 
 // Dynamic database creation for Bun vs Node.js compatibility using libsql
 const createDatabase = (path: string): DatabaseHandle => {
@@ -44,17 +55,18 @@ const resolveDatabasePath = (): string => {
 
 // Pure function: check if path should be ignored (relative to root)
 const shouldIgnorePath = (absolutePath: string, rootDir: string): boolean => {
+  const resolvedRoot = resolve(rootDir);
+  const resolvedPath = resolve(absolutePath);
+
   // Never ignore the root directory itself
-  if (absolutePath === rootDir) {
+  if (resolvedPath === resolvedRoot) {
     return false;
   }
 
   // Check if any subdirectory component is in the ignored list
-  const relativePath = absolutePath.startsWith(rootDir)
-    ? absolutePath.slice(rootDir.length + 1)
-    : absolutePath;
-  const parts = relativePath.split("/").filter(Boolean);
-  return parts.some((part) => IGNORED_DIRECTORIES.includes(part));
+  const relativePath = relative(resolvedRoot, resolvedPath);
+  const parts = relativePath.split(sep).filter(Boolean);
+  return parts.some((part) => part !== ".." && IGNORED_DIRECTORIES.includes(part));
 };
 
 // Pure function: generate UUID v4
@@ -118,7 +130,6 @@ const initializeDatabase = (db: DatabaseHandle): void => {
   `);
 
   // Initialize highlights schema (adds columns to resources table + new highlights table)
-  const { initializeHighlightsSchema } = require("./highlights");
   initializeHighlightsSchema(db);
 };
 
@@ -133,16 +144,22 @@ export const openDatabase = (dbPath?: string): { db: DatabaseHandle; path: strin
 };
 
 // Side effect: recursively scan directory and create resources
-const scanAndCreateResources = async (
-  db: DatabaseHandle,
-  rootDir: string,
-  maxDepth: number,
-  pathMap: Map<string, string>
-): Promise<void> => {
+const scanAndCreateResources = async (params: {
+  db: DatabaseHandle;
+  rootDir: string;
+  maxDepth: number;
+  pathMap: Map<string, string>;
+  isClosed: () => boolean;
+}): Promise<void> => {
+  const { db, rootDir, maxDepth, pathMap, isClosed } = params;
   const { scanMarkdownFiles } = await import("./scanner");
+  const resolvedRoot = resolve(rootDir);
 
   // Scan directory tree (same depth as the sidebar so analytics stay in sync)
-  const files = await scanMarkdownFiles(rootDir, maxDepth);
+  const files = await scanMarkdownFiles(resolvedRoot, maxDepth);
+  if (isClosed()) {
+    return;
+  }
 
   const insertStmt = db.prepare(
     "INSERT OR IGNORE INTO resources (id, path, type, created_at, size_bytes) VALUES (?, ?, ?, ?, ?)"
@@ -153,13 +170,13 @@ const scanAndCreateResources = async (
   // Insert root directory first
   const rootId = generateId();
   const rootTimestamp = Date.now();
-  insertStmt.run(rootId, rootDir, "dir", rootTimestamp, null);
+  insertStmt.run(rootId, resolvedRoot, "dir", rootTimestamp, null);
 
-  const existingRoot = selectStmt.get(rootDir) as { id: string } | undefined;
+  const existingRoot = selectStmt.get(resolvedRoot) as { id: string } | undefined;
   if (existingRoot) {
-    pathMap.set(rootDir, existingRoot.id);
+    pathMap.set(resolvedRoot, existingRoot.id);
   } else {
-    pathMap.set(rootDir, rootId);
+    pathMap.set(resolvedRoot, rootId);
   }
 
   // Helper: insert directory resource
@@ -196,11 +213,15 @@ const scanAndCreateResources = async (
     let currentPath = dirname(absolutePath);
     const dirsToCreate: string[] = [];
 
-    while (currentPath !== rootDir && !processedDirs.has(currentPath)) {
-      if (!shouldIgnorePath(currentPath, rootDir)) {
+    while (currentPath !== resolvedRoot && !processedDirs.has(currentPath)) {
+      if (!shouldIgnorePath(currentPath, resolvedRoot)) {
         dirsToCreate.unshift(currentPath);
       }
-      currentPath = dirname(currentPath);
+      const parentPath = dirname(currentPath);
+      if (parentPath === currentPath) {
+        break;
+      }
+      currentPath = parentPath;
     }
 
     return dirsToCreate;
@@ -212,10 +233,10 @@ const scanAndCreateResources = async (
       const processedDirs = new Set<string>();
 
       for (const file of filesToInsert) {
-        const absolutePath = join(rootDir, file.path);
+        const absolutePath = join(resolvedRoot, file.path);
 
         // Skip ignored paths
-        if (shouldIgnorePath(absolutePath, rootDir)) {
+        if (shouldIgnorePath(absolutePath, resolvedRoot)) {
           continue;
         }
 
@@ -321,12 +342,17 @@ export const initEventService = (config: Config, dbPath?: string): EventService 
     resourceType: ResourceType;
   }> = [];
   let isScanning = true;
+  let isClosed = false;
 
   // Flush any events queued during scanning (also runs on scan failure so
   // events are never silently dropped - recordEventSync creates resources
   // on demand when the scan did not).
   const flushQueue = (): void => {
     isScanning = false;
+    if (isClosed) {
+      eventQueue.length = 0;
+      return;
+    }
     for (const event of eventQueue) {
       recordEventSync(event.type, event.path, event.resourceType);
     }
@@ -334,9 +360,19 @@ export const initEventService = (config: Config, dbPath?: string): EventService 
   };
 
   // Start async resource scanning
-  const scanPromise = scanAndCreateResources(db, config.directory, config.treeDepth, pathMap)
+  const scanPromise = scanAndCreateResources({
+    db,
+    rootDir: config.directory,
+    maxDepth: config.treeDepth,
+    pathMap,
+    isClosed: () => isClosed,
+  })
     .then(flushQueue)
     .catch((err) => {
+      if (isClosed) {
+        eventQueue.length = 0;
+        return;
+      }
       console.error("[events] Failed to scan resources:", err);
       flushQueue();
     });
@@ -347,6 +383,9 @@ export const initEventService = (config: Config, dbPath?: string): EventService 
     absolutePath: string,
     resourceType: ResourceType
   ): void => {
+    if (isClosed) {
+      return;
+    }
     // Skip ignored paths
     if (shouldIgnorePath(absolutePath, config.directory)) {
       return;
@@ -398,35 +437,62 @@ export const initEventService = (config: Config, dbPath?: string): EventService 
     }
   };
 
-  // Public API: get analytics data
-  const getAnalytics = async (directory?: string): Promise<AnalyticsData> => {
+  // Pure helper: build SQL path filter clause and bound parameters.
+  // Passing null targets all history across every tracked directory.
+  const buildDirectoryFilter = (
+    directory: string | null,
+    alias = "r"
+  ): { clause: string; params: string[] } => {
+    if (directory === null) {
+      return { clause: "1 = 1", params: [] };
+    }
+    const [exact, prefix] = directoryMatchParams(directory);
+    return {
+      clause: `(${alias}.path = ? OR ${alias}.path LIKE ? ESCAPE '!')`,
+      params: [exact, prefix],
+    };
+  };
+
+  // Public API: get analytics data.
+  // `directory === undefined` defaults to config.directory; `null` returns all history.
+  const getAnalytics = async (directory?: string | null): Promise<AnalyticsData> => {
     // Wait for scanning to complete
     await scanPromise;
 
-    const targetDir = directory || config.directory;
+    const targetDir = directory === undefined ? config.directory : directory;
+    const filter = buildDirectoryFilter(targetDir, "r");
 
     // Get most viewed documents
     const mostViewedStmt = db.prepare(`
       SELECT r.path, r.size_bytes, COUNT(e.id) as views
       FROM resources r
       JOIN events e ON e.resource_id = r.id
-      WHERE e.type = 'view' AND r.path LIKE ?
+      WHERE e.type = 'view' AND r.type = 'file' AND ${filter.clause}
       GROUP BY r.id
       ORDER BY views DESC
       LIMIT 20
     `);
-    const mostViewed = mostViewedStmt.all(`${targetDir}%`) as Array<{
+    const mostViewed = mostViewedStmt.all(...filter.params) as Array<{
       path: string;
       size_bytes: number | null;
       views: number;
     }>;
+
+    // Total count of distinct viewed file resources (uncapped by LIMIT 20)
+    const totalViewedStmt = db.prepare(`
+      SELECT COUNT(DISTINCT r.id) as count
+      FROM resources r
+      JOIN events e ON e.resource_id = r.id
+      WHERE e.type = 'view' AND r.type = 'file' AND ${filter.clause}
+    `);
+    const totalViewedDocuments = (totalViewedStmt.get(...filter.params) as { count: number }).count;
 
     // Get documents with zero views
     const zeroViewsStmt = db.prepare(`
       SELECT r.path, r.size_bytes
       FROM resources r
       WHERE r.type = 'file'
-        AND r.path LIKE ?
+        AND ${filter.clause}
         AND NOT EXISTS (
           SELECT 1 FROM events e
           WHERE e.resource_id = r.id AND e.type = 'view'
@@ -434,25 +500,42 @@ export const initEventService = (config: Config, dbPath?: string): EventService 
       ORDER BY r.path
       LIMIT 50
     `);
-    const zeroViews = zeroViewsStmt.all(`${targetDir}%`) as Array<{
+    const zeroViews = zeroViewsStmt.all(...filter.params) as Array<{
       path: string;
       size_bytes: number | null;
     }>;
 
+    // Total count of unviewed file resources (uncapped by LIMIT 50)
+    const totalUnviewedStmt = db.prepare(`
+      SELECT COUNT(*) as count
+      FROM resources r
+      WHERE r.type = 'file'
+        AND ${filter.clause}
+        AND NOT EXISTS (
+          SELECT 1 FROM events e
+          WHERE e.resource_id = r.id AND e.type = 'view'
+        )
+    `);
+    const totalUnviewedDocuments = (totalUnviewedStmt.get(...filter.params) as { count: number })
+      .count;
+
     // Get total events
-    const totalEventsStmt = db.prepare(
-      "SELECT COUNT(*) as count FROM events WHERE resource_id IN (SELECT id FROM resources WHERE path LIKE ?)"
-    );
-    const totalEvents = (totalEventsStmt.get(`${targetDir}%`) as { count: number }).count;
+    const totalEventsStmt = db.prepare(`
+      SELECT COUNT(*) as count
+      FROM events e
+      JOIN resources r ON e.resource_id = r.id
+      WHERE ${filter.clause}
+    `);
+    const totalEvents = (totalEventsStmt.get(...filter.params) as { count: number }).count;
 
     // Get total resources
     const totalResourcesStmt = db.prepare(
-      "SELECT COUNT(*) as count FROM resources WHERE path LIKE ?"
+      `SELECT COUNT(*) as count FROM resources r WHERE ${filter.clause}`
     );
-    const totalResources = (totalResourcesStmt.get(`${targetDir}%`) as { count: number }).count;
+    const totalResources = (totalResourcesStmt.get(...filter.params) as { count: number }).count;
 
     return {
-      currentDirectory: targetDir,
+      currentDirectory: targetDir ?? "",
       mostViewed: mostViewed.map((row) => ({
         path: row.path,
         name: basename(row.path),
@@ -467,10 +550,12 @@ export const initEventService = (config: Config, dbPath?: string): EventService 
       })),
       totalEvents,
       totalResources,
+      totalViewedDocuments,
+      totalUnviewedDocuments,
     };
   };
 
-  // Public API: get activity time series
+  // Public API: get activity time series. `directory === null` returns all history.
   const getActivityTimeSeries = async (
     directory: string | null,
     days: number
@@ -478,7 +563,7 @@ export const initEventService = (config: Config, dbPath?: string): EventService 
     // Wait for scanning to complete
     await scanPromise;
 
-    const targetDir = directory || config.directory;
+    const filter = buildDirectoryFilter(directory, "r");
     const startTimestamp = Date.now() - days * 24 * 60 * 60 * 1000;
 
     const stmt = db.prepare(`
@@ -487,12 +572,12 @@ export const initEventService = (config: Config, dbPath?: string): EventService 
         COUNT(*) as count
       FROM events e
       JOIN resources r ON e.resource_id = r.id
-      WHERE e.timestamp >= ? AND r.path LIKE ?
+      WHERE e.timestamp >= ? AND ${filter.clause}
       GROUP BY date
       ORDER BY date ASC
     `);
 
-    const results = stmt.all(startTimestamp, `${targetDir}%`) as Array<{
+    const results = stmt.all(startTimestamp, ...filter.params) as Array<{
       date: string;
       count: number;
     }>;
@@ -504,7 +589,7 @@ export const initEventService = (config: Config, dbPath?: string): EventService 
     }
 
     const timeSeries: Array<{ date: string; count: number }> = [];
-    for (let i = 0; i < days; i++) {
+    for (let i = 0; i < days; i += 1) {
       const date = new Date(Date.now() - i * 24 * 60 * 60 * 1000);
       const dateStr = date.toISOString().split("T")[0] as string;
       timeSeries.unshift({
@@ -559,6 +644,9 @@ export const initEventService = (config: Config, dbPath?: string): EventService 
   const cleanupOldEventsService = async (
     days: number
   ): Promise<{ deletedEvents: number; deletedResources: number }> => {
+    if (!Number.isFinite(days) || days < 0) {
+      throw new Error(`Invalid days value: ${days}. Must be a non-negative number`);
+    }
     const cutoffTime = Date.now() - days * 24 * 60 * 60 * 1000;
 
     // Delete old events
@@ -566,10 +654,12 @@ export const initEventService = (config: Config, dbPath?: string): EventService 
     const eventsResult = deleteEventsStmt.run(cutoffTime);
     const deletedEvents = eventsResult.changes || 0;
 
-    // Delete resources that have no events (orphaned resources)
+    // Delete orphaned resources that have neither events nor highlights
+    // (resources with highlights must be preserved because highlights cascade on delete).
     const deleteResourcesStmt = db.prepare(`
-      DELETE FROM resources 
+      DELETE FROM resources
       WHERE id NOT IN (SELECT DISTINCT resource_id FROM events)
+        AND id NOT IN (SELECT DISTINCT resource_id FROM highlights)
     `);
     const resourcesResult = deleteResourcesStmt.run();
     const deletedResources = resourcesResult.changes || 0;
@@ -590,6 +680,8 @@ export const initEventService = (config: Config, dbPath?: string): EventService 
 
   // Public API: close database
   const close = (): void => {
+    isClosed = true;
+    eventQueue.length = 0;
     db.close();
   };
 
@@ -701,6 +793,9 @@ export const getDatabaseStats = async (): Promise<import("./types").DatabaseStat
 export const cleanupOldEvents = (
   days: number
 ): { deletedEvents: number; deletedResources: number } => {
+  if (!Number.isFinite(days) || days < 0) {
+    throw new Error(`Invalid days value: ${days}. Must be a non-negative number`);
+  }
   const { db } = openDatabase();
 
   try {
@@ -711,10 +806,11 @@ export const cleanupOldEvents = (
     const eventsResult = deleteEventsStmt.run(cutoffTime);
     const deletedEvents = eventsResult.changes || 0;
 
-    // Delete resources that have no events (orphaned resources)
+    // Delete orphaned resources that have neither events nor highlights
     const deleteResourcesStmt = db.prepare(`
-      DELETE FROM resources 
+      DELETE FROM resources
       WHERE id NOT IN (SELECT DISTINCT resource_id FROM events)
+        AND id NOT IN (SELECT DISTINCT resource_id FROM highlights)
     `);
     const resourcesResult = deleteResourcesStmt.run();
     const deletedResources = resourcesResult.changes || 0;
