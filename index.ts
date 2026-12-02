@@ -2,7 +2,7 @@
 
 // Main entrypoint
 
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -25,13 +25,16 @@ import type { Config, ParsedArgs } from "./src/types";
 // Delay before opening the browser, to let the server finish binding.
 const BROWSER_OPEN_DELAY_MS = 300;
 
+// Pure function: percent-encode each segment of a relative path for a /view/ URL
+const encodePath = (path: string): string => path.split("/").map(encodeURIComponent).join("/");
+
 // Pure function: determine the initial URL to open based on config
 const computeInitialUrl = (baseUrl: string, config: Config): string => {
   if (config.openToAnalytics) {
     return `${baseUrl}/analytics`;
   }
   if (config.initialFile) {
-    return `${baseUrl}/view/${getRelativePath(config.initialFile, config.directory)}`;
+    return `${baseUrl}/view/${encodePath(getRelativePath(config.initialFile, config.directory))}`;
   }
   return baseUrl;
 };
@@ -81,7 +84,7 @@ const handleDocsCommand = async (flags: ParsedArgs["flags"]): Promise<void> => {
   if (existsSync(docsPath)) {
     console.log(`→ Updating cached documentation at ${docsPath}...`);
     try {
-      execSync("git pull --rebase", { cwd: docsPath, stdio: "inherit" });
+      execFileSync("git", ["pull", "--rebase"], { cwd: docsPath, stdio: "inherit" });
       console.log("✓ Documentation updated\n");
     } catch (_error) {
       console.log("  Warning: Could not update docs, using cached version\n");
@@ -89,7 +92,7 @@ const handleDocsCommand = async (flags: ParsedArgs["flags"]): Promise<void> => {
   } else {
     console.log(`→ Cloning llmd repository to ${docsPath}...`);
     try {
-      execSync(`git clone ${REPO_URL} "${docsPath}"`, { stdio: "inherit" });
+      execFileSync("git", ["clone", REPO_URL, docsPath], { stdio: "inherit" });
       console.log("✓ Repository cloned successfully\n");
     } catch (error) {
       throw new Error(
@@ -142,7 +145,9 @@ const handleDbCleanup = (days: number): void => {
 
 // Side effect: Handle db clear command
 const handleDbClear = async (): Promise<void> => {
-  console.log("⚠️  This will delete ALL analytics data (events and resources).");
+  console.log(
+    "⚠️  This will delete ALL analytics data and highlights (events, resources, and highlights)."
+  );
   console.log("   This action cannot be undone.\n");
 
   // Read user confirmation from stdin

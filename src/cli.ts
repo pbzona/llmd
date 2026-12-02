@@ -1,6 +1,6 @@
 // CLI argument parsing and validation (functional style)
 
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import pkg from "../package.json" with { type: "json" };
 import { loadThemePreferences } from "./events";
@@ -142,8 +142,11 @@ const parseArchiveCommand = (
   }
 
   if (nextArg === "show") {
-    const path = args[index + 2];
-    return { subcommand: "show", nextIndex: index + 2, path };
+    const candidatePath = args[index + 2];
+    if (candidatePath && !candidatePath.startsWith("-")) {
+      return { subcommand: "show", nextIndex: index + 2, path: candidatePath };
+    }
+    return { subcommand: "show", nextIndex: index + 1 };
   }
 
   return { subcommand: "list", nextIndex: index };
@@ -239,9 +242,9 @@ const parseCommandFlag = (
   }
   if (arg === "export") {
     flags.export = true;
-    // Check if next arg is a path (doesn't start with --)
+    // Check if next arg is a path (doesn't start with -)
     const nextArg = args[index + 1];
-    if (nextArg && !nextArg.startsWith("--")) {
+    if (nextArg && !nextArg.startsWith("-")) {
       flags.exportPath = nextArg;
       return index + 1;
     }
@@ -250,19 +253,19 @@ const parseCommandFlag = (
   return null;
 };
 
-// Helper: parse flags with values (options + commands)
+// Helper: parse flags with values (options + commands). Returns the new index
+// (possibly unchanged for bare commands), or null when `arg` was not matched.
 const parseValueFlag = (
   arg: string,
   args: string[],
   index: number,
   flags: ParsedArgs["flags"]
-): number => {
+): number | null => {
   const option = parseOptionFlag(arg, args, index, flags);
   if (option !== null) {
     return option;
   }
-  const command = parseCommandFlag(arg, args, index, flags);
-  return command ?? index;
+  return parseCommandFlag(arg, args, index, flags);
 };
 
 // Pure function: parse raw CLI arguments
@@ -281,9 +284,9 @@ export const parseArgs = (args: string[]): ParsedArgs => {
       continue;
     }
 
-    // Try parsing as value flag
+    // Try parsing as value flag or command
     const newIndex = parseValueFlag(arg, args, i, flags);
-    if (newIndex !== i) {
+    if (newIndex !== null) {
       i = newIndex;
       continue;
     }
@@ -318,14 +321,18 @@ export const createConfig = (parsed: ParsedArgs): Config => {
   const { path = ".", flags } = parsed;
   const { directory, initialFile } = resolvePath(path);
 
-  // Load saved theme preferences from database
+  // Load saved theme preferences from database (ignore deleted custom themes)
   const savedPreferences = loadThemePreferences();
+  const savedTheme =
+    savedPreferences.theme && themeExists(savedPreferences.theme)
+      ? savedPreferences.theme
+      : undefined;
 
   return {
     directory,
     initialFile,
     port: flags.port ?? 0,
-    theme: flags.theme ?? savedPreferences.theme ?? "dark",
+    theme: flags.theme ?? savedTheme ?? "dark",
     open: flags.open ?? true,
     watch: flags.watch ?? false,
     openToAnalytics: flags.analytics ?? false,
@@ -337,6 +344,16 @@ export const createConfig = (parsed: ParsedArgs): Config => {
 export const validateConfig = (config: Config): void => {
   if (!existsSync(config.directory)) {
     throw new Error(`Directory not found: ${config.directory}`);
+  }
+  if (!statSync(config.directory).isDirectory()) {
+    throw new Error(`Not a directory: ${config.directory}`);
+  }
+
+  if (
+    config.initialFile &&
+    !(existsSync(config.initialFile) && statSync(config.initialFile).isFile())
+  ) {
+    throw new Error(`File not found: ${config.initialFile}`);
   }
 
   if (!themeExists(config.theme)) {
@@ -396,7 +413,11 @@ const handleDbCommand = (subcommand: "check" | "cleanup" | "clear", days?: numbe
     return { type: "db-check" };
   }
   if (subcommand === "cleanup") {
-    return { type: "db-cleanup", days: days ?? 30 };
+    const resolvedDays = days ?? 30;
+    if (!Number.isInteger(resolvedDays) || resolvedDays < 0) {
+      throw new Error(`Invalid days: ${resolvedDays}. Must be a non-negative integer`);
+    }
+    return { type: "db-cleanup", days: resolvedDays };
   }
   return { type: "db-clear" };
 };
