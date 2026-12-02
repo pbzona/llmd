@@ -1,16 +1,9 @@
 // Markdown parsing and rendering (functional style)
 
-import { marked } from "marked";
+import { posix } from "node:path";
+import { Marked, type Token } from "marked";
+import { escapeAttr, escapeHtml } from "./escape";
 import { highlightCode } from "./highlighter";
-
-// Configure marked for GFM
-marked.setOptions({
-  gfm: true,
-  breaks: false,
-});
-
-// Regex for heading detection (moved to top level for performance)
-const HEADING_REGEX = /^(#{1,6})\s+(.+)$/;
 
 // Slug construction regexes (top-level for performance)
 const MD_LINK_REGEX = /\[([^\]]+)\]\([^)]*\)/g;
@@ -40,56 +33,91 @@ const makeUniqueSlug = (slug: string, seen: Map<string, number>): string => {
   return count === 0 ? slug : `${slug}-${count}`;
 };
 
-// Pure function: extract headings from markdown for TOC
+// Pure helper: walk marked lexer tokens in document order to collect headings.
+const collectHeadingTokens = (
+  tokens: Token[],
+  headings: Array<{ level: number; text: string; id: string }>,
+  seenSlugs: Map<string, number>
+): void => {
+  for (const token of tokens) {
+    if (token.type === "heading") {
+      const text = token.text.trim();
+      const id = makeUniqueSlug(slugifyHeading(text), seenSlugs);
+      headings.push({ level: token.depth, text, id });
+      continue;
+    }
+
+    if (token.type === "list") {
+      for (const item of token.items) {
+        if (item.tokens) {
+          collectHeadingTokens(item.tokens, headings, seenSlugs);
+        }
+      }
+      continue;
+    }
+
+    if ("tokens" in token && Array.isArray(token.tokens)) {
+      collectHeadingTokens(token.tokens, headings, seenSlugs);
+    }
+  }
+};
+
+// Pure function: extract headings from markdown for TOC using marked's lexer
+// so fenced/indented code blocks, setext headings, and nested blocks match
+// rendered output 1-to-1.
 export const extractHeadings = (
   markdown: string
 ): Array<{ level: number; text: string; id: string }> => {
+  const parser = new Marked({ gfm: true, breaks: false });
+  const tokens = parser.lexer(markdown);
   const headings: Array<{ level: number; text: string; id: string }> = [];
-  const lines = markdown.split("\n");
-  const seenSlugs = new Map<string, number>();
-  let inCodeBlock = false;
-
-  for (const line of lines) {
-    // Track code fence boundaries (``` or ~~~)
-    if (line.trim().startsWith("```") || line.trim().startsWith("~~~")) {
-      inCodeBlock = !inCodeBlock;
-      continue;
-    }
-
-    // Skip lines inside code blocks
-    if (inCodeBlock) {
-      continue;
-    }
-
-    const match = line.match(HEADING_REGEX);
-    if (match) {
-      const level = match[1]!.length;
-      const text = match[2]!.trim();
-      const id = makeUniqueSlug(slugifyHeading(text), seenSlugs);
-      headings.push({ level, text, id });
-    }
-  }
-
+  collectHeadingTokens(tokens, headings, new Map<string, number>());
   return headings;
 };
 
-// Markdown link rewriting regexes (top-level for performance)
-// Matches [text](path.md) or [text](./path.md) with an optional #fragment.
-const MARKDOWN_MD_LINK_REGEX = /\[([^\]]+)\]\((?:\.\/)?([^)\s#]+\.md)(#[^)]*)?\)/g;
 const ABSOLUTE_URL_REGEX = /^(?:[a-z][a-z0-9+.-]*:)?\/\//i;
+const LEADING_DOT_SLASH_REGEX = /^\.\//;
 
-// Pure function: rewrite relative markdown links to /view/ URLs.
-// Leaves absolute URLs untouched and preserves #fragments.
-const rewriteMarkdownLinks = (markdown: string): string =>
-  markdown.replace(MARKDOWN_MD_LINK_REGEX, (match, text, path, fragment = "") =>
-    ABSOLUTE_URL_REGEX.test(path) ? match : `[${text}](/view/${path}${fragment})`
-  );
+// Pure function: rewrite a relative `.md` link href to a `/view/` URL,
+// resolving relative to `currentPath`'s directory when provided.
+const rewriteMarkdownHref = (href: string, currentPath?: string): string => {
+  const hashIndex = href.indexOf("#");
+  const target = hashIndex === -1 ? href : href.slice(0, hashIndex);
+  const fragment = hashIndex === -1 ? "" : href.slice(hashIndex);
 
-// Pure function: render markdown to HTML
-export const renderMarkdown = (markdown: string): string => {
-  const rewritten = rewriteMarkdownLinks(markdown);
-  const html = marked.parse(rewritten) as string;
-  return html;
+  if (
+    !target ||
+    ABSOLUTE_URL_REGEX.test(target) ||
+    target.startsWith("/") ||
+    !target.endsWith(".md")
+  ) {
+    return href;
+  }
+
+  const baseDir = currentPath ? posix.dirname(currentPath) : "";
+  const combined = baseDir && baseDir !== "." ? `${baseDir}/${target}` : target;
+  const normalized = posix.normalize(combined).replace(LEADING_DOT_SLASH_REGEX, "");
+
+  if (normalized === ".." || normalized.startsWith("../")) {
+    return href;
+  }
+
+  return `/view/${normalized}${fragment}`;
+};
+
+// Pure function: render markdown to HTML, rewriting relative `.md` link tokens
+// (without touching code blocks or inline code).
+export const renderMarkdown = (markdown: string, currentPath?: string): string => {
+  const parser = new Marked({
+    gfm: true,
+    breaks: false,
+    walkTokens: (token) => {
+      if (token.type === "link" && typeof token.href === "string") {
+        token.href = rewriteMarkdownHref(token.href, currentPath);
+      }
+    },
+  });
+  return parser.parse(markdown) as string;
 };
 
 // The HTML named entities for U+00A0..U+00FF, in code point order (accented
@@ -183,8 +211,19 @@ export const extractPlainText = (markdown: string): string => {
   );
 };
 
-// Pure function: convert inline backtick code to <code> tags
-const renderInlineCode = (text: string): string => text.replace(/`([^`]+)`/g, "<code>$1</code>");
+const INLINE_CODE_SPLIT_REGEX = /(`[^`]+`)/g;
+
+// Pure function: HTML-escape heading text while converting inline backtick code to <code> tags.
+const renderInlineCode = (text: string): string =>
+  text
+    .split(INLINE_CODE_SPLIT_REGEX)
+    .map((part) => {
+      if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+        return `<code>${escapeHtml(part.slice(1, -1))}</code>`;
+      }
+      return escapeHtml(part);
+    })
+    .join("");
 
 // Pure function: generate table of contents HTML from headings
 export const generateTOC = (
@@ -197,7 +236,7 @@ export const generateTOC = (
   const items = headings
     .map(
       (h) =>
-        `<li class="toc-level-${h.level}"><a href="#${h.id}">${renderInlineCode(h.text)}</a></li>`
+        `<li class="toc-level-${h.level}"><a href="#${escapeAttr(h.id)}">${renderInlineCode(h.text)}</a></li>`
     )
     .join("\n");
 
@@ -205,7 +244,7 @@ export const generateTOC = (
 };
 
 // Heading element regex (marked emits <hN>...</hN> with no attributes)
-const HEADING_ELEMENT_REGEX = /<h([1-6])>(.+?)<\/h\1>/g;
+const HEADING_ELEMENT_REGEX = /<h([1-6])>([\s\S]+?)<\/h\1>/g;
 
 // Pure function: add IDs to headings in HTML.
 // When `ids` is supplied (from extractHeadings) it is consumed in document
@@ -219,12 +258,12 @@ export const addHeadingIds = (html: string, ids?: string[]): string => {
       ? (ids[index] ?? slugifyHeading(text))
       : makeUniqueSlug(slugifyHeading(text), seenSlugs);
     index += 1;
-    return `<h${level} id="${id}">${text}</h${level}>`;
+    return `<h${level} id="${escapeAttr(id)}">${text}</h${level}>`;
   });
 };
 
-// Code block regex for syntax highlighting
-const CODE_BLOCK_REGEX = /<pre><code(?:\s+class="language-(\w+)")?>([\s\S]*?)<\/code><\/pre>/g;
+// Code block regex for syntax highlighting (allows languages like c++, c#, objective-c, shell-session)
+const CODE_BLOCK_REGEX = /<pre><code(?:\s+class="language-([^"]+)")?>([\s\S]*?)<\/code><\/pre>/g;
 
 // Pure function: decode HTML entities produced by marked inside code blocks.
 // `&amp;` is decoded last so escaped entities (e.g. `&amp;quot;`) survive.
@@ -236,34 +275,47 @@ const decodeCodeEntities = (code: string): string =>
     .replace(/&#39;/g, "'")
     .replace(/&amp;/g, "&");
 
-// Function: apply syntax highlighting to code blocks in HTML
+// Function: apply syntax highlighting to code blocks in HTML using exact match offsets
 const applySyntaxHighlighting = async (html: string, codeTheme?: string): Promise<string> => {
   const matches = Array.from(html.matchAll(CODE_BLOCK_REGEX));
-  let result = html;
+  if (matches.length === 0) {
+    return html;
+  }
+
+  const parts: string[] = [];
+  let cursor = 0;
 
   for (const match of matches) {
-    const [fullMatch, lang, code] = match;
-    if (!(fullMatch && code)) {
+    const fullMatch = match[0];
+    const lang = match[1];
+    const code = match[2];
+    const matchIndex = match.index ?? 0;
+
+    parts.push(html.slice(cursor, matchIndex));
+    cursor = matchIndex + fullMatch.length;
+
+    if (!code) {
+      parts.push(fullMatch);
       continue;
     }
 
     const decodedCode = decodeCodeEntities(code);
     const highlighted = await highlightCode(decodedCode, lang, codeTheme);
-
-    // Use a replacer function so `$&`/`$'` in highlighted output are literal.
-    result = result.replace(fullMatch, () => highlighted);
+    parts.push(highlighted);
   }
 
-  return result;
+  parts.push(html.slice(cursor));
+  return parts.join("");
 };
 
 // Combined function: full markdown processing pipeline
 export const processMarkdown = async (
   markdown: string,
-  codeTheme?: string
+  codeTheme?: string,
+  currentPath?: string
 ): Promise<{ html: string; toc: string }> => {
   const headings = extractHeadings(markdown);
-  const rawHtml = renderMarkdown(markdown);
+  const rawHtml = renderMarkdown(markdown, currentPath);
   const htmlWithIds = addHeadingIds(
     rawHtml,
     headings.map((h) => h.id)

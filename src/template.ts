@@ -1,7 +1,7 @@
 // HTML template generation
 
 import { escapeAttr, escapeHtml, scriptValue } from "./escape";
-import { getTheme, type Theme, type ThemeDesign } from "./theme-config";
+import { getTheme, isDarkColor, type Theme, type ThemeDesign } from "./theme-config";
 import type { Config, MarkdownFile } from "./types";
 
 // Pure function: percent-encode a relative path for use in a /view/ URL,
@@ -72,7 +72,7 @@ const getDesignStyles = (design: ThemeDesign | undefined, fonts: Theme["fonts"])
     }
 
     body[data-design="technical"] .sidebar {
-      width: 260px;
+      width: var(--sidebar-width, 260px);
     }
 
     body[data-design="technical"] .sidebar-header {
@@ -205,7 +205,7 @@ const getDesignStyles = (design: ThemeDesign | undefined, fonts: Theme["fonts"])
     }
 
     body[data-design="editorial"] .sidebar {
-      width: 248px;
+      width: var(--sidebar-width, 248px);
     }
 
     body[data-design="editorial"] .sidebar-header {
@@ -364,7 +364,7 @@ const getDesignStyles = (design: ThemeDesign | undefined, fonts: Theme["fonts"])
     }
 
     body[data-design="cozy"] .sidebar {
-      width: 300px;
+      width: var(--sidebar-width, 300px);
     }
 
     body[data-design="cozy"] .sidebar-header {
@@ -489,8 +489,8 @@ const getStyles = (themeName: string): string => {
   const theme = getTheme(themeName);
   const colors = theme.colors;
   const fontFamilies = theme.fonts;
-  // Determine if theme is dark based on background brightness
-  const isDark = Number.parseInt(colors.bg.replace("#", ""), 16) < 0x80_80_80;
+  // Determine if theme is dark based on WCAG relative luminance
+  const isDark = isDarkColor(colors.bg);
   const p = isDark ? DARK_PALETTE : LIGHT_PALETTE;
 
   return `
@@ -524,7 +524,7 @@ const getStyles = (themeName: string): string => {
     }
     
     .sidebar {
-      width: 280px;
+      width: var(--sidebar-width, 280px);
       background: var(--sidebar-bg);
       border-right: 1px solid var(--border);
       overflow-y: auto;
@@ -1137,7 +1137,7 @@ const getStyles = (themeName: string): string => {
     .highlight-create-btn,
     .highlight-save-btn {
       background: var(--accent);
-      color: white;
+      color: ${p.copyText};
       border: none;
       padding: 8px 16px;
       border-radius: 4px;
@@ -1347,7 +1347,7 @@ const generateFontImport = (themeName: string): string => {
 
   return `<link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="${googleFontsUrl}" rel="stylesheet">`;
+<link href="${escapeAttr(googleFontsUrl)}" rel="stylesheet">`;
 };
 
 // Options for base layout
@@ -1431,7 +1431,7 @@ export const generateIndexPage = (
 
   // Get top 3-4 files from root directory (depth 0)
   const rootFiles = files.filter((f) => f.depth === 0).slice(0, 4);
-  const isDark = config.theme === "dark";
+  const isDark = isDarkColor(getTheme(config.theme).colors.bg);
   const fileList =
     rootFiles.length > 0
       ? `<div style="margin-top: 24px; text-align: left; display: inline-block;">

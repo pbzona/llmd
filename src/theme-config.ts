@@ -311,6 +311,52 @@ const LEGACY_THEME_CONFIG_KEYS = new Set(["colorThemes", "fontThemes"]);
 const isNonThemeConfigKey = (name: string): boolean =>
   name.startsWith("_") || LEGACY_THEME_CONFIG_KEYS.has(name);
 
+const HEX_COLOR_REGEX = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+const RGB_COLOR_REGEX = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i;
+
+// Pure function: parse a CSS hex or rgb() color into [r, g, b] channels (0-255).
+const parseRgbColor = (color: string): [number, number, number] | null => {
+  const trimmed = color.trim();
+  const hexMatch = trimmed.match(HEX_COLOR_REGEX);
+  if (hexMatch) {
+    const raw = hexMatch[1] as string;
+    const expanded =
+      raw.length === 3 ? `${raw[0]}${raw[0]}${raw[1]}${raw[1]}${raw[2]}${raw[2]}` : raw.slice(0, 6);
+    return [
+      Number.parseInt(expanded.slice(0, 2), 16),
+      Number.parseInt(expanded.slice(2, 4), 16),
+      Number.parseInt(expanded.slice(4, 6), 16),
+    ];
+  }
+
+  const rgbMatch = trimmed.match(RGB_COLOR_REGEX);
+  if (rgbMatch) {
+    return [
+      Math.min(255, Number.parseInt(rgbMatch[1] as string, 10)),
+      Math.min(255, Number.parseInt(rgbMatch[2] as string, 10)),
+      Math.min(255, Number.parseInt(rgbMatch[3] as string, 10)),
+    ];
+  }
+
+  return null;
+};
+
+// Pure function: determine whether a background color is dark using WCAG relative luminance.
+export const isDarkColor = (color: string): boolean => {
+  const channels = parseRgbColor(color);
+  if (!channels) {
+    return true;
+  }
+
+  const linear = channels.map((channel) => {
+    const srgb = channel / 255;
+    return srgb <= 0.039_28 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  });
+  const luminance =
+    0.2126 * (linear[0] ?? 0) + 0.7152 * (linear[1] ?? 0) + 0.0722 * (linear[2] ?? 0);
+  return luminance < 0.5;
+};
+
 // Pure function: validate a single custom theme, logging why it was skipped.
 const validateTheme = (name: string, theme: unknown): Theme | null => {
   if (typeof theme !== "object" || theme === null) {
@@ -327,6 +373,11 @@ const validateTheme = (name: string, theme: unknown): Theme | null => {
     return null;
   }
 
+  if (colors.headingColor !== undefined && typeof colors.headingColor !== "string") {
+    console.warn(`[llmd] Skipping theme with invalid headingColor: ${name}`);
+    return null;
+  }
+
   if (!fonts || REQUIRED_FONT_PROPS.some((prop) => typeof fonts[prop] !== "string")) {
     console.warn(`[llmd] Skipping theme with missing/incomplete fonts: ${name}`);
     return null;
@@ -334,6 +385,11 @@ const validateTheme = (name: string, theme: unknown): Theme | null => {
 
   if (fonts.googleFontsUrl !== undefined && typeof fonts.googleFontsUrl !== "string") {
     console.warn(`[llmd] Skipping theme with invalid googleFontsUrl: ${name}`);
+    return null;
+  }
+
+  if (t.codeTheme !== undefined && typeof t.codeTheme !== "string") {
+    console.warn(`[llmd] Skipping theme with invalid codeTheme: ${name}`);
     return null;
   }
 

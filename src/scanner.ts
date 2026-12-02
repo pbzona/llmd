@@ -19,12 +19,15 @@ const DEFAULT_IGNORE = [
 const shouldIgnore = (name: string, ignoreList: string[]): boolean =>
   ignoreList.includes(name) || name.startsWith(".");
 
+// Pure function: normalize a relative path to POSIX "/" separators for URLs/templates
+const toPosixPath = (path: string): string => path.split(sep).join("/");
+
 // Pure function: calculate depth from root (directory depth, not including filename)
 const calculateDepth = (path: string): number => {
   if (path === "") {
     return 0;
   }
-  const parts = path.split(sep);
+  const parts = path.split("/");
   // Subtract 1 because the last part is the filename
   return Math.max(0, parts.length - 1);
 };
@@ -47,7 +50,7 @@ const scanDirectory = async (
 
   for (const entry of entries) {
     const fullPath = join(dir, entry);
-    const relativePath = relative(rootDir, fullPath);
+    const relativePath = toPosixPath(relative(rootDir, fullPath));
 
     // Check if we should ignore this entry
     if (shouldIgnore(entry, options.ignore)) {
@@ -99,6 +102,6 @@ export const scanMarkdownFiles = async (rootDir: string, maxDepth = 5): Promise<
   return sortFiles(files);
 };
 
-// Helper: get relative path for a specific file from root
+// Helper: get relative path for a specific file from root (POSIX separators)
 export const getRelativePath = (filePath: string, rootDir: string): string =>
-  relative(rootDir, filePath);
+  toPosixPath(relative(rootDir, filePath));

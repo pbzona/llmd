@@ -22,13 +22,30 @@ import typescript from "shiki/langs/typescript.mjs";
 import xml from "shiki/langs/xml.mjs";
 import yaml from "shiki/langs/yaml.mjs";
 
-// Lazy-initialized highlighter singleton
+const DEFAULT_CODE_THEME = "github-dark";
+
+// Bundled Shiki themes that can be loaded by name.
+const SUPPORTED_CODE_THEMES = new Set([
+  "github-dark",
+  "github-light",
+  "nord",
+  "dracula",
+  "monokai",
+  "solarized-dark",
+  "solarized-light",
+]);
+
+// Lazy-initialized highlighter singleton and in-flight promises (dedupes concurrent loads).
 let highlighter: HighlighterCore | null = null;
-
-// Track loaded themes to avoid reloading
+let highlighterInitPromise: Promise<HighlighterCore> | null = null;
 const loadedThemes = new Set<string>();
+const themeLoadPromises = new Map<string, Promise<void>>();
 
-// Pure function: dynamically import a theme
+// Pure function: normalize a requested Shiki theme name to a bundled theme.
+export const resolveSupportedCodeTheme = (themeName: string | undefined): string =>
+  themeName && SUPPORTED_CODE_THEMES.has(themeName) ? themeName : DEFAULT_CODE_THEME;
+
+// Pure function: dynamically import a bundled theme
 // biome-ignore lint/suspicious/noExplicitAny: Shiki theme type compatibility
 const loadTheme = async (themeName: string): Promise<any> => {
   switch (themeName) {
@@ -73,29 +90,60 @@ const languageModules = {
   dockerfile,
 };
 
-// Initialize highlighter with only the languages we need
-const getHighlighter = async (themeName: string): Promise<HighlighterCore> => {
-  if (!highlighter) {
-    // Flatten all language arrays into single array
-    const allLangs = Object.values(languageModules).flat();
-
-    // Load the initial theme (loadTheme returns an untyped Shiki theme object)
-    const theme = await loadTheme(themeName);
-
-    highlighter = await createHighlighterCore({
-      langs: allLangs,
-      themes: [theme],
-      engine: createJavaScriptRegexEngine(),
-    });
-
-    loadedThemes.add(themeName);
-  } else if (!loadedThemes.has(themeName)) {
-    // Load additional theme if not already loaded
-    const theme = await loadTheme(themeName);
-    await highlighter.loadTheme(theme);
-    loadedThemes.add(themeName);
+// Side effect: ensure `themeName` is loaded onto `hl`, deduplicating concurrent loads.
+const ensureThemeLoaded = async (hl: HighlighterCore, themeName: string): Promise<void> => {
+  if (loadedThemes.has(themeName)) {
+    return;
   }
 
+  let pending = themeLoadPromises.get(themeName);
+  if (!pending) {
+    pending = (async () => {
+      const theme = await loadTheme(themeName);
+      await hl.loadTheme(theme);
+      loadedThemes.add(themeName);
+    })();
+    themeLoadPromises.set(themeName, pending);
+    try {
+      await pending;
+    } finally {
+      themeLoadPromises.delete(themeName);
+    }
+    return;
+  }
+
+  await pending;
+};
+
+// Side effect: initialize highlighter with only the languages we need
+const getHighlighter = async (themeName: string): Promise<HighlighterCore> => {
+  if (!highlighter) {
+    if (!highlighterInitPromise) {
+      highlighterInitPromise = (async () => {
+        const allLangs = Object.values(languageModules).flat();
+        const theme = await loadTheme(themeName);
+        const created = await createHighlighterCore({
+          langs: allLangs,
+          themes: [theme],
+          engine: createJavaScriptRegexEngine(),
+        });
+        loadedThemes.add(themeName);
+        highlighter = created;
+        return created;
+      })();
+    }
+
+    try {
+      const hl = await highlighterInitPromise;
+      await ensureThemeLoaded(hl, themeName);
+      return hl;
+    } catch (error) {
+      highlighterInitPromise = null;
+      throw error;
+    }
+  }
+
+  await ensureThemeLoaded(highlighter, themeName);
   return highlighter;
 };
 
@@ -124,7 +172,7 @@ const detectLanguage = (lang: string | undefined): SupportedLanguage | "plaintex
   return normalized in languageModules ? (normalized as SupportedLanguage) : "plaintext";
 };
 
-// Pure function: highlight code with Shiki
+// Side effect: highlight code with Shiki
 export const highlightCode = async (
   code: string,
   lang: string | undefined,
@@ -132,8 +180,7 @@ export const highlightCode = async (
 ): Promise<string> => {
   try {
     const language = detectLanguage(lang);
-    // Use provided codeTheme or fallback to github-dark
-    const shikiTheme = codeTheme || "github-dark";
+    const shikiTheme = resolveSupportedCodeTheme(codeTheme);
 
     // Get highlighter instance (lazy-loaded with theme)
     const hl = await getHighlighter(shikiTheme);
